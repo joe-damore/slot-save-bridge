@@ -1,0 +1,10 @@
+.git
+.github
+.kb
+node_modules
+dist
+test
+support
+Slot_Android_Save_Sync_Workaround.json
+.gitignore
+*.md
