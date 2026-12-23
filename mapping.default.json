@@ -1,0 +1,137 @@
+{
+  "version": 1,
+  "coreSaveFolders": {
+    "mGBA": { "saveExtension": "srm", "companions": ["rtc"] },
+    "gpSP": { "saveExtension": "srm", "companions": ["rtc"] },
+    "Gambatte": { "saveExtension": "srm", "companions": ["rtc"] },
+    "FCEUmm": { "saveExtension": "srm", "companions": ["rtc"] },
+    "Nestopia": { "saveExtension": "srm", "companions": ["rtc"] },
+    "Snes9x": { "saveExtension": "srm", "companions": ["rtc"] },
+    "bsnes": { "saveExtension": "srm", "companions": ["rtc"] },
+    "Genesis Plus GX": { "saveExtension": "srm", "companions": ["rtc"] },
+    "PicoDrive": { "saveExtension": "srm", "companions": ["rtc"] },
+    "Gearsystem": { "saveExtension": "srm", "companions": ["rtc"] },
+    "Beetle NeoPop": { "saveExtension": "flash" },
+    "RACE": { "saveExtension": "ngf" },
+    "Beetle WonderSwan": { "saveExtension": "srm" },
+    "Handy": { "saveExtension": "eeprom" },
+    "Beetle Lynx": { "saveExtension": "srm" },
+    "PokeMini": { "saveExtension": "eep" },
+    "fake-08": { "saveExtension": "p8d.txt" },
+    "PICO-8": { "saveExtension": "p8d.txt" },
+    "FinalBurn Neo": {
+      "saveExtension": "fs",
+      "companions": ["memcard", "rtc"],
+      "subdir": "fbneo"
+    },
+    "Geolith": { "saveExtension": "mcr", "companions": ["nv", "srm"] },
+    "Beetle PCE Fast": { "saveExtension": "srm" },
+    "Beetle PCE": { "saveExtension": "srm" },
+    "PokeDaisy": { "aliasOf": "mGBA" }
+  },
+  "platforms": {
+    "gba": {
+      "romDirs": ["gba"],
+      "romExtensions": ["gba"],
+      "canonical": { "main": "srm", "companions": ["rtc"] },
+      "targets": ["mGBA", "gpSP"]
+    },
+    "gb": {
+      "romDirs": ["gb"],
+      "romExtensions": ["gb", "gbc"],
+      "canonical": { "main": "srm", "companions": ["rtc"] },
+      "targets": ["mGBA", "Gambatte"]
+    },
+    "gbc": {
+      "romDirs": ["gbc"],
+      "romExtensions": ["gb", "gbc"],
+      "canonical": { "main": "srm", "companions": ["rtc"] },
+      "targets": ["mGBA", "Gambatte"]
+    },
+    "nes": {
+      "romDirs": ["nes", "famicom"],
+      "romExtensions": ["nes", "fc", "unf", "unif"],
+      "canonical": { "main": "srm", "companions": ["rtc"] },
+      "targets": ["FCEUmm", "Nestopia"]
+    },
+    "snes": {
+      "romDirs": ["snes", "sfc", "snesna", "sfam"],
+      "romExtensions": ["sfc", "smc"],
+      "canonical": { "main": "srm", "companions": ["rtc"] },
+      "targets": ["Snes9x", "bsnes"]
+    },
+    "md": {
+      "romDirs": ["megadrive", "genesis", "megadrivejp", "genesis-slash-megadrive", "sega-mega-drive"],
+      "romExtensions": ["md", "gen", "smd", "bin"],
+      "canonical": { "main": "srm", "companions": ["rtc"] },
+      "targets": ["Genesis Plus GX", "PicoDrive"]
+    },
+    "sms": {
+      "romDirs": ["mastersystem", "master-system"],
+      "romExtensions": ["sms"],
+      "canonical": { "main": "srm", "companions": ["rtc"] },
+      "targets": ["Genesis Plus GX", "Gearsystem"]
+    },
+    "gg": {
+      "romDirs": ["gamegear"],
+      "romExtensions": ["gg"],
+      "canonical": { "main": "srm", "companions": ["rtc"] },
+      "targets": ["Genesis Plus GX", "Gearsystem"]
+    },
+    "ngp": {
+      "romDirs": ["ngp", "ngpc", "neo-geo-pocket", "neo-geo-pocket-color"],
+      "romExtensions": ["ngp", "ngc", "ngpc"],
+      "canonical": { "main": "flash" },
+      "targets": ["Beetle NeoPop", "RACE"]
+    },
+    "ws": {
+      "romDirs": ["wonderswan", "wonderswancolor", "wonderswan-color"],
+      "romExtensions": ["ws", "wsc"],
+      "canonical": { "main": "srm" },
+      "targets": ["Beetle WonderSwan"]
+    },
+    "lynx": {
+      "romDirs": ["atarilynx", "lynx", "atari-lynx"],
+      "romExtensions": ["lnx", "lyx"],
+      "canonical": { "main": "eeprom" },
+      "targets": ["Handy", "Beetle Lynx"]
+    },
+    "pokemini": {
+      "romDirs": ["pokemini", "pokemon-mini"],
+      "romExtensions": ["min"],
+      "canonical": { "main": "eep" },
+      "targets": ["PokeMini"]
+    },
+    "pico8": {
+      "romDirs": ["pico8", "pico-8", "pico"],
+      "romExtensions": ["p8", "png"],
+      "canonical": { "main": "p8d.txt" },
+      "targets": ["fake-08", "PICO-8"]
+    },
+    "neogeo": {
+      "romDirs": ["neogeo", "neogeoaes", "neogeomvs", "neo-geo"],
+      "romExtensions": ["zip", "neo"],
+      "variants": {
+        "fbneo": {
+          "when": { "romExtensions": ["zip"], "coreExtensions": ["fs"], "core": "FinalBurn Neo" },
+          "canonical": { "main": "fs", "companions": ["memcard"] },
+          "targets": ["FinalBurn Neo"]
+        },
+        "geolith": {
+          "when": { "romExtensions": ["neo"], "coreExtensions": ["mcr", "nv"], "core": "Geolith" },
+          "canonical": { "main": "mcr", "companions": ["nv", "srm"] },
+          "targets": ["Geolith"]
+        }
+      }
+    },
+    "pce": {
+      "romDirs": ["pcengine", "tg16", "supergrafx", "turbografx16--1", "pc-engine"],
+      "romExtensions": ["pce", "sgx"],
+      "canonical": { "main": "srm" },
+      "targets": ["Beetle PCE Fast", "Beetle PCE"],
+      "imposedCore": [
+        { "romExtensions": ["sgx"], "core": "Beetle PCE" }
+      ]
+    }
+  }
+}

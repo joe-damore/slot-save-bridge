@@ -1,0 +1,1349 @@
+import { createHash, randomBytes } from "node:crypto";
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs";
+import path from "node:path";
+import { attributeSlotEntry, attributionKey } from "./attribute.js";
+import type { ResolvedConfig } from "./config.js";
+import type { Mapping } from "./mapping.js";
+import { loadOverrides } from "./overrides.js";
+import { loadOrBuildRomIndex, romExtensionFor, type RomIndex } from "./rom-index.js";
+import {
+  scanTrees,
+  type PlatformScanEntry,
+  type SlotScanEntry,
+  type TreeScanResult,
+} from "./scan.js";
+import {
+  identifyPlatformFile,
+  imposedCoreFor,
+  normalizeName,
+  platformCanonical,
+  platformTargets,
+  resolveCore,
+  type CoreTarget,
+} from "./slot.js";
+import { saveState, type StateArtifact, type StateFile, type StateSave } from "./state.js";
+
+export interface RunCounts {
+  copied: number;
+  repaired: number;
+  conflicts: number;
+  quarantined: number;
+  deleted: number;
+  skipped: number;
+  unresolved: number;
+  observedDeletions: number;
+  errors: number;
+}
+
+export interface RunSummary {
+  trigger: string;
+  startedAt: string;
+  finishedAt: string;
+  counts: RunCounts;
+  unresolved: string[];
+  warnings: string[];
+  layoutFrozen: boolean;
+}
+
+export interface ReconcileOptions {
+  config: ResolvedConfig;
+  mapping: Mapping;
+  state: StateFile;
+  romIndex?: RomIndex;
+  overrides?: Map<string, string>;
+  dryRun?: boolean;
+  now?: Date;
+  trigger?: string;
+  log?: (entry: Record<string, unknown>) => void;
+}
+
+export interface ReconcileResult {
+  summary: RunSummary;
+  state: StateFile;
+}
+
+interface LogicalSave {
+  key: string;
+  platform: string;
+  stem: string;
+  variant: string;
+  platformFiles: Map<string, PlatformScanEntry[]>;
+  slotFiles: Map<string, Map<string, SlotScanEntry>>;
+}
+
+interface ManifestEntry {
+  kind: "conflicts" | "deleted";
+  action: string;
+  platform: string;
+  stem: string;
+  side: string;
+  core: string | undefined;
+  sourcePath: string;
+  storedPath: string | undefined;
+  hash: string;
+}
+
+function saveKey(platform: string, stem: string, variant: string): string {
+  return `${platform}|${normalizeName(stem)}|${variant}`;
+}
+
+function variantArg(variant: string): string | undefined {
+  return variant === "default" ? undefined : variant;
+}
+
+function safePathPart(value: string): string {
+  return value.replace(/[\\/]/g, "_").replace(/^\.+$/, "_") || "_";
+}
+
+function hashBytes(data: Buffer): string {
+  return createHash("sha256").update(data).digest("hex");
+}
+
+function hashFileFresh(filePath: string): string {
+  return hashBytes(readFileSync(filePath));
+}
+
+function slotPathFor(
+  slotRoot: string,
+  target: CoreTarget,
+  stem: string,
+  role: string,
+): string {
+  const directory = target.subdir === undefined
+    ? path.join(slotRoot, target.core)
+    : path.join(slotRoot, target.core, target.subdir);
+  const extension = role === "main"
+    ? target.saveExtension
+    : (target.companions.find((companion) => companion.toLowerCase() === role.toLowerCase()) ?? role);
+  return path.join(directory, `${stem}.${extension}`);
+}
+
+function platformPathFor(
+  platformDir: string,
+  canonical: { main: string; companions?: string[] | undefined },
+  stem: string,
+  role: string,
+): string {
+  const extension = role === "main"
+    ? canonical.main
+    : (canonical.companions?.find((companion) => companion.toLowerCase() === role.toLowerCase()) ?? role);
+  return path.join(platformDir, `${stem}.${extension}`);
+}
+
+function slotRoleForTarget(target: CoreTarget, extension: string): string | undefined {
+  const lower = extension.toLowerCase();
+  if (lower === target.saveExtension.toLowerCase()) {
+    return "main";
+  }
+  if (target.companions.some((companion) => companion.toLowerCase() === lower)) {
+    return lower;
+  }
+  return undefined;
+}
+
+function targetSupportsRole(target: CoreTarget, role: string): boolean {
+  if (role === "main") {
+    return true;
+  }
+  return target.companions.some((companion) => companion.toLowerCase() === role.toLowerCase());
+}
+
+function atomicWriteFile(filePath: string, data: Buffer): void {
+  const directory = path.dirname(filePath);
+  mkdirSync(directory, { recursive: true });
+  const tempPath = path.join(
+    directory,
+    `.bridge-tmp-${randomBytes(6).toString("hex")}`,
+  );
+  const fd = openSync(tempPath, "wx");
+  try {
+    writeSync(fd, data);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  renameSync(tempPath, filePath);
+  try {
+    const dirFd = openSync(directory, "r");
+    try {
+      fsyncSync(dirFd);
+    } finally {
+      closeSync(dirFd);
+    }
+  } catch {
+    // Directory fsync is not supported everywhere.
+  }
+}
+
+export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
+  const { config, mapping, state } = options;
+  const dryRun = options.dryRun === true;
+  const nowDate = options.now ?? new Date();
+  const nowIso = nowDate.toISOString();
+  const trigger = options.trigger ?? "manual";
+  const log = options.log ?? (() => undefined);
+  const overrides = options.overrides ?? loadOverrides(config.state.overridesFile);
+
+  const counts: RunCounts = {
+    copied: 0,
+    repaired: 0,
+    conflicts: 0,
+    quarantined: 0,
+    deleted: 0,
+    skipped: 0,
+    unresolved: 0,
+    observedDeletions: 0,
+    errors: 0,
+  };
+  const unresolvedList: string[] = [];
+
+  const scan = scanTrees(config, mapping);
+  const warnings = [...scan.warnings];
+  for (const warning of warnings) {
+    log({ level: "warn", event: "scan_warning", message: warning });
+  }
+
+  const layoutCheck = detectLayoutFreeze(config, mapping, state, scan);
+  if (layoutCheck.frozen) {
+    counts.errors += 1;
+    for (const reason of layoutCheck.reasons) {
+      warnings.push(reason);
+      log({ level: "error", event: "layout_change_freeze", message: reason });
+    }
+    log({ level: "error", event: "layout_change_freeze", message: "Run aborted without changes; migrate layout and bootstrap state" });
+    return {
+      summary: {
+        trigger,
+        startedAt: nowIso,
+        finishedAt: new Date().toISOString(),
+        counts,
+        unresolved: [],
+        warnings,
+        layoutFrozen: true,
+      },
+      state,
+    };
+  }
+
+  const romIndex = options.romIndex ?? loadOrBuildRomIndex(config, mapping, { writeCache: !dryRun });
+
+  const observedHashes = new Map<string, string>();
+  for (const entry of [...scan.slotFiles, ...scan.platformFiles]) {
+    try {
+      observedHashes.set(entry.path, hashFileFresh(entry.path));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      warnings.push(`Cannot hash '${entry.path}': ${message}`);
+    }
+  }
+
+  const rawSlotStems = new Map<string, Set<string>>();
+  for (const entry of scan.slotFiles) {
+    const resolved = resolveCore(mapping, entry.coreFolder);
+    if (resolved === undefined) {
+      continue;
+    }
+    const stemSet = rawSlotStems.get(resolved) ?? new Set<string>();
+    stemSet.add(normalizeName(entry.stem));
+    rawSlotStems.set(resolved, stemSet);
+  }
+
+  const timestamp = nowIso.replace(/[:.]/g, "-");
+  const manifestEntries: ManifestEntry[] = [];
+  const quarantinedSources = new Set<string>();
+  let stateDirty = false;
+
+  const quarantineFile = (
+    kind: "conflicts" | "deleted",
+    sourcePath: string,
+    meta: {
+      action: string;
+      platform: string;
+      stem: string;
+      side: string;
+      core?: string | undefined;
+    },
+  ): string | undefined => {
+    if (dryRun) {
+      counts.quarantined += 1;
+      log({
+        level: "info",
+        event: "quarantine_planned",
+        kind,
+        sourcePath,
+        platform: meta.platform,
+        stem: meta.stem,
+      });
+      return undefined;
+    }
+
+    const data = readFileSync(sourcePath);
+    const hash = hashBytes(data);
+    const stemPart = safePathPart(meta.stem);
+    const corePart = meta.core === undefined ? meta.side : `${meta.side}-${safePathPart(meta.core)}`;
+    const fileName = `${corePart}-${safePathPart(path.basename(sourcePath))}`;
+    let relative = path.join(timestamp, safePathPart(meta.platform), stemPart, fileName);
+    let destination = path.join(config.state.stagingDir, kind, relative);
+    let suffix = 1;
+    while (existsSync(destination)) {
+      relative = path.join(
+        timestamp,
+        safePathPart(meta.platform),
+        stemPart,
+        `${fileName}.${suffix}`,
+      );
+      destination = path.join(config.state.stagingDir, kind, relative);
+      suffix += 1;
+    }
+
+    atomicWriteFile(destination, data);
+    const storedHash = hashFileFresh(destination);
+    if (storedHash !== hash) {
+      throw new Error(`Quarantine hash verification failed for '${destination}'`);
+    }
+
+    manifestEntries.push({
+      kind,
+      action: meta.action,
+      platform: meta.platform,
+      stem: meta.stem,
+      side: meta.side,
+      core: meta.core,
+      sourcePath,
+      storedPath: path.relative(config.state.dir, destination),
+      hash,
+    });
+    quarantinedSources.add(sourcePath);
+    counts.quarantined += 1;
+    log({
+      level: "info",
+      event: "quarantined",
+      kind,
+      sourcePath,
+      storedPath: destination,
+      hash,
+    });
+    return destination;
+  };
+
+  const quarantineOnce = (
+    kind: "conflicts" | "deleted",
+    sourcePath: string,
+    meta: {
+      action: string;
+      platform: string;
+      stem: string;
+      side: string;
+      core?: string | undefined;
+    },
+  ): string | undefined => {
+    if (quarantinedSources.has(sourcePath)) {
+      return undefined;
+    }
+    quarantinedSources.add(sourcePath);
+    return quarantineFile(kind, sourcePath, meta);
+  };
+
+  const unlinkFile = (filePath: string): void => {
+    if (dryRun) {
+      return;
+    }
+    if (existsSync(filePath)) {
+      unlinkSync(filePath);
+    }
+  };
+
+  const writeTargetFile = (
+    targetPath: string,
+    data: Buffer,
+    expectedHash: string,
+    isRepair: boolean,
+  ): boolean => {
+    if (dryRun) {
+      if (isRepair) {
+        counts.repaired += 1;
+      } else {
+        counts.copied += 1;
+      }
+      log({ level: "info", event: "write_planned", path: targetPath, hash: expectedHash });
+      return true;
+    }
+
+    const currentExists = existsSync(targetPath);
+    const scannedHash = observedHashes.get(targetPath);
+    if (currentExists) {
+      const currentHash = hashFileFresh(targetPath);
+      if (scannedHash === undefined || scannedHash !== currentHash) {
+        log({ level: "warn", event: "target_changed_during_run", path: targetPath });
+        counts.skipped += 1;
+        return false;
+      }
+    } else if (scannedHash !== undefined) {
+      log({ level: "warn", event: "target_changed_during_run", path: targetPath });
+      counts.skipped += 1;
+      return false;
+    }
+
+    atomicWriteFile(targetPath, data);
+    const writtenHash = hashFileFresh(targetPath);
+    if (writtenHash !== expectedHash) {
+      throw new Error(`Write verification failed for '${targetPath}'`);
+    }
+    observedHashes.set(targetPath, expectedHash);
+    if (isRepair) {
+      counts.repaired += 1;
+    } else {
+      counts.copied += 1;
+    }
+    log({ level: "info", event: "wrote", path: targetPath, hash: expectedHash });
+    return true;
+  };
+
+  const ensureFile = (
+    targetPath: string,
+    winnerHash: string,
+    winnerBytes: Buffer,
+    isRepair: boolean,
+  ): boolean => {
+    if (existsSync(targetPath)) {
+      let currentHash: string;
+      try {
+        currentHash = hashFileFresh(targetPath);
+      } catch {
+        currentHash = "";
+      }
+      if (currentHash === winnerHash) {
+        return true;
+      }
+    }
+    return writeTargetFile(targetPath, winnerBytes, winnerHash, isRepair);
+  };
+
+  const saves = new Map<string, LogicalSave>();
+  const getSave = (platform: string, stem: string, variant: string): LogicalSave => {
+    const key = saveKey(platform, stem, variant);
+    const existing = saves.get(key);
+    if (existing !== undefined) {
+      return existing;
+    }
+    const created: LogicalSave = {
+      key,
+      platform,
+      stem,
+      variant,
+      platformFiles: new Map(),
+      slotFiles: new Map(),
+    };
+    saves.set(key, created);
+    return created;
+  };
+
+  for (const entry of scan.platformFiles) {
+    const platform = mapping.platforms[entry.platform];
+    if (platform === undefined) {
+      warnings.push(`Ignoring file for unmapped platform '${entry.platform}': ${entry.path}`);
+      continue;
+    }
+    const identity = identifyPlatformIdentity(mapping, entry);
+    if (identity === undefined) {
+      warnings.push(`Ignoring unrecognized platform save: ${entry.path}`);
+      continue;
+    }
+    const save = getSave(entry.platform, entry.stem, identity.variant);
+    const list = save.platformFiles.get(identity.role) ?? [];
+    list.push(entry);
+    save.platformFiles.set(identity.role, list);
+  }
+
+  for (const entry of scan.slotFiles) {
+    const attribution = attributeSlotEntry(
+      entry,
+      mapping,
+      romIndex,
+      overrides,
+      state.attribution,
+    );
+    if (attribution === undefined) {
+      unresolvedList.push(`${entry.coreFolder}/${entry.fileName}`);
+      counts.unresolved += 1;
+      log({
+        level: "warn",
+        event: "unresolved",
+        core: entry.coreFolder,
+        file: entry.fileName,
+        stem: entry.stem,
+      });
+      continue;
+    }
+
+    const targets = platformTargets(
+      mapping,
+      attribution.platform,
+      variantArg(attribution.variant),
+    );
+    const target = targets?.find((candidate) => candidate.core === attribution.resolvedCore);
+    if (target === undefined) {
+      warnings.push(
+        `Ignoring slot save whose core is not a target: ${entry.path}`,
+      );
+      counts.skipped += 1;
+      continue;
+    }
+
+    const role = slotRoleForTarget(target, entry.extension);
+    if (role === undefined) {
+      warnings.push(`Ignoring slot save with unrecognized role: ${entry.path}`);
+      counts.skipped += 1;
+      continue;
+    }
+
+    if (attribution.source === "rom" || attribution.source === "override") {
+      const key = attributionKey(attribution.resolvedCore, entry.stem);
+      if (state.attribution[key] !== attribution.platform) {
+        state.attribution[key] = attribution.platform;
+        stateDirty = true;
+      }
+    }
+
+    const save = getSave(attribution.platform, entry.stem, attribution.variant);
+    const byRole = save.slotFiles.get(target.core) ?? new Map<string, SlotScanEntry>();
+    if (!byRole.has(role)) {
+      byRole.set(role, entry);
+    }
+    save.slotFiles.set(target.core, byRole);
+  }
+
+  for (const [key, stateSave] of Object.entries(state.saves)) {
+    if (!saves.has(key)) {
+      const save = getSave(stateSave.platform, stateSave.stem, stateSave.variant);
+      void save;
+    }
+  }
+
+  const getStateSave = (save: LogicalSave): StateSave | undefined => state.saves[save.key];
+  const ensureStateSave = (save: LogicalSave): StateSave => {
+    const existing = state.saves[save.key];
+    if (existing !== undefined) {
+      return existing;
+    }
+    const created: StateSave = {
+      platform: save.platform,
+      stem: save.stem,
+      variant: save.variant,
+      artifacts: {},
+    };
+    state.saves[save.key] = created;
+    return created;
+  };
+  const setArtifactState = (
+    save: LogicalSave,
+    role: string,
+    hash: string,
+    platformPresent: boolean,
+    slotTargets: string[],
+  ): void => {
+    const stateSave = ensureStateSave(save);
+    const artifact: StateArtifact = {
+      hash,
+      platformPresent,
+      slotPresent: slotTargets.length > 0,
+      slotTargets,
+    };
+    stateSave.artifacts[role] = artifact;
+    stateDirty = true;
+  };
+  const removeArtifactState = (save: LogicalSave, role: string): void => {
+    const stateSave = state.saves[save.key];
+    if (stateSave === undefined) {
+      return;
+    }
+    delete stateSave.artifacts[role];
+    if (Object.keys(stateSave.artifacts).length === 0) {
+      delete state.saves[save.key];
+    }
+    stateDirty = true;
+  };
+
+  const activeTargetsFor = (save: LogicalSave): CoreTarget[] => {
+    const base = platformTargets(mapping, save.platform, variantArg(save.variant)) ?? [];
+    if (base.length === 0) {
+      return [];
+    }
+    const romExtension = romExtensionFor(romIndex, save.platform, save.stem);
+    const imposed = imposedCoreFor(mapping, save.platform, romExtension);
+    if (imposed !== undefined) {
+      return base.filter((target) => target.core === imposed);
+    }
+    return base;
+  };
+
+  const processSyncthingConflicts = (): void => {
+    if (!config.policy.quarantineSyncthingConflicts) {
+      return;
+    }
+    for (const conflictPath of scan.syncthingConflictFiles) {
+      if (!existsSync(conflictPath)) {
+        continue;
+      }
+      const safeRelative = (base: string): string =>
+        path
+          .relative(base, conflictPath)
+          .split(path.sep)
+          .map(safePathPart)
+          .join(path.sep);
+      const slotRelative = path.relative(config.trees.slot.root, conflictPath);
+      let treeRelative: string;
+      if (
+        slotRelative !== "" &&
+        !slotRelative.startsWith("..") &&
+        !path.isAbsolute(slotRelative)
+      ) {
+        treeRelative = path.join("slot", safeRelative(config.trees.slot.root));
+      } else {
+        const matchedPlatform = Object.entries(config.trees.platforms).find(([, tree]) => {
+          const relative = path.relative(tree.dir, conflictPath);
+          return relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative);
+        });
+        treeRelative = matchedPlatform === undefined
+          ? path.join("other", safePathPart(path.basename(conflictPath)))
+          : path.join(
+              "platforms",
+              safePathPart(matchedPlatform[0]),
+              safeRelative(matchedPlatform[1].dir),
+            );
+      }
+      const destination = path.join(
+        config.state.stagingDir,
+        "conflicts",
+        `syncthing-${timestamp}`,
+        treeRelative,
+      );
+      if (dryRun) {
+        counts.quarantined += 1;
+        log({ level: "info", event: "syncthing_conflict_planned", sourcePath: conflictPath });
+        continue;
+      }
+
+      const data = readFileSync(conflictPath);
+      atomicWriteFile(destination, data);
+      const sourceHash = hashBytes(data);
+      if (hashFileFresh(destination) !== sourceHash) {
+        throw new Error(`Quarantine hash verification failed for '${destination}'`);
+      }
+      manifestEntries.push({
+        kind: "conflicts",
+        action: "syncthing-conflict",
+        platform: "syncthing",
+        stem: path.basename(conflictPath),
+        side: "syncthing",
+        core: undefined,
+        sourcePath: conflictPath,
+        storedPath: path.relative(config.state.dir, destination),
+        hash: sourceHash,
+      });
+      counts.quarantined += 1;
+      unlinkSync(conflictPath);
+      log({
+        level: "info",
+        event: "syncthing_conflict_quarantined",
+        sourcePath: conflictPath,
+        storedPath: destination,
+      });
+    }
+  };
+
+  for (const save of saves.values()) {
+    try {
+    const platformTree = config.trees.platforms[save.platform];
+    const canonical = platformCanonical(mapping, save.platform, variantArg(save.variant));
+    if (platformTree === undefined || canonical === undefined) {
+      warnings.push(`Skipping save for unconfigured platform '${save.platform}': ${save.key}`);
+      counts.skipped += 1;
+      continue;
+    }
+
+    const targets = activeTargetsFor(save);
+    const stateSave = getStateSave(save);
+    const prevMain = stateSave?.artifacts["main"];
+
+    const baseTargets = platformTargets(mapping, save.platform, variantArg(save.variant)) ?? [];
+    for (const target of baseTargets) {
+      const key = attributionKey(target.core, save.stem);
+      if (state.attribution[key] !== save.platform) {
+        state.attribution[key] = save.platform;
+        stateDirty = true;
+      }
+    }
+
+    const platformCandidates = (role: string): PlatformScanEntry[] =>
+      [...(save.platformFiles.get(role) ?? [])].sort((a, b) => a.path.localeCompare(b.path));
+    const canonicalPathFor = (role: string): string =>
+      platformPathFor(platformTree.dir, canonical, save.stem, role);
+    const choosePlatform = (
+      role: string,
+    ): {
+      entry: PlatformScanEntry | undefined;
+      hash: string | undefined;
+      duplicates: PlatformScanEntry[];
+      canonicalPath: string;
+    } => {
+      const canonicalPath = canonicalPathFor(role);
+      const entries = platformCandidates(role);
+      if (entries.length === 0) {
+        return { entry: undefined, hash: undefined, duplicates: [], canonicalPath };
+      }
+      const fallback = entries[0];
+      if (fallback === undefined) {
+        return { entry: undefined, hash: undefined, duplicates: [], canonicalPath };
+      }
+      const chosen = entries.find((entry) => entry.path === canonicalPath) ?? fallback;
+      const hash = hashFileFresh(chosen.path);
+      return {
+        entry: chosen,
+        hash,
+        duplicates: entries.filter((entry) => entry.path !== chosen.path),
+        canonicalPath,
+      };
+    };
+
+    // Deletion detection for the main artifact (applies to the whole save).
+    let deletionDetectedBy: string | undefined;
+    if (prevMain !== undefined) {
+      const mainPlatform = choosePlatform("main");
+      const slotMainEntries = new Map<string, SlotScanEntry | undefined>();
+      for (const target of targets) {
+        slotMainEntries.set(target.core, save.slotFiles.get(target.core)?.get("main"));
+      }
+      const presentSlotEntries = [...slotMainEntries.values()].filter(
+        (entry): entry is SlotScanEntry => entry !== undefined,
+      );
+      const anySlotPresent = presentSlotEntries.length > 0;
+      const slotChanged = presentSlotEntries.some(
+        (entry) => hashFileFresh(entry.path) !== prevMain.hash,
+      );
+      const rawUnresolvedSlotExists = targets.some(
+        (target) =>
+          slotMainEntries.get(target.core) === undefined &&
+          rawSlotStems.get(target.core)?.has(normalizeName(save.stem)) === true,
+      );
+
+      if (!mainPlatform.entry && prevMain.platformPresent) {
+        if (!(anySlotPresent && slotChanged) && !rawUnresolvedSlotExists) {
+          deletionDetectedBy = "platform-absent";
+        }
+      } else if (mainPlatform.entry && mainPlatform.hash === prevMain.hash) {
+        const activeCores = new Set(targets.map((target) => target.core));
+        const disappeared = prevMain.slotTargets.filter((core) => {
+          if (!activeCores.has(core) || slotMainEntries.get(core) !== undefined) {
+            return false;
+          }
+          return rawSlotStems.get(core)?.has(normalizeName(save.stem)) !== true;
+        });
+        if (disappeared.length > 0 && !slotChanged) {
+          deletionDetectedBy = `slot-target-absent:${disappeared[0]}`;
+        }
+      }
+    }
+
+    if (deletionDetectedBy !== undefined) {
+      if (!config.policy.enableDeletions) {
+        counts.observedDeletions += 1;
+        log({
+          level: "warn",
+          event: "observed_deletion",
+          key: save.key,
+          detectedBy: deletionDetectedBy,
+        });
+        continue;
+      }
+
+      const pending = state.pendingDeletions[save.key];
+      if (pending === undefined) {
+        if (!dryRun) {
+          state.pendingDeletions[save.key] = {
+            firstSeen: nowIso,
+            detectedBy: deletionDetectedBy,
+          };
+          stateDirty = true;
+        }
+        log({
+          level: "info",
+          event: "deletion_pending",
+          key: save.key,
+          detectedBy: deletionDetectedBy,
+        });
+        continue;
+      }
+
+      const elapsedMs = nowDate.getTime() - Date.parse(pending.firstSeen);
+      if (elapsedMs < config.policy.deletionGraceSeconds * 1000) {
+        log({ level: "info", event: "deletion_waiting", key: save.key });
+        continue;
+      }
+
+      const filesToDelete = new Set<string>();
+      for (const entries of save.platformFiles.values()) {
+        for (const entry of entries) {
+          filesToDelete.add(entry.path);
+        }
+      }
+      for (const byRole of save.slotFiles.values()) {
+        for (const entry of byRole.values()) {
+          filesToDelete.add(entry.path);
+        }
+      }
+
+      for (const filePath of filesToDelete) {
+        if (!existsSync(filePath)) {
+          continue;
+        }
+        const isSlot = filePath.startsWith(config.trees.slot.root + path.sep);
+        quarantineFile("deleted", filePath, {
+          action: "deleted-save",
+          platform: save.platform,
+          stem: save.stem,
+          side: isSlot ? "slot" : "platform",
+          core: isSlot
+            ? path.relative(config.trees.slot.root, filePath).split(path.sep)[0]
+            : undefined,
+        });
+        unlinkFile(filePath);
+        counts.deleted += 1;
+        observedHashes.delete(filePath);
+      }
+
+      delete state.saves[save.key];
+      delete state.pendingDeletions[save.key];
+      stateDirty = true;
+      log({ level: "info", event: "deleted_save", key: save.key });
+      continue;
+    }
+
+    if (state.pendingDeletions[save.key] !== undefined) {
+      delete state.pendingDeletions[save.key];
+      stateDirty = true;
+      log({ level: "info", event: "deletion_cancelled", key: save.key });
+    }
+
+    const roles = new Set<string>(["main", ...(canonical.companions ?? [])]);
+    for (const role of save.platformFiles.keys()) {
+      roles.add(role);
+    }
+    for (const byRole of save.slotFiles.values()) {
+      for (const role of byRole.keys()) {
+        roles.add(role);
+      }
+    }
+    for (const role of Object.keys(stateSave?.artifacts ?? {})) {
+      roles.add(role);
+    }
+
+    for (const role of roles) {
+      const roleTargets = targets.filter((target) => targetSupportsRole(target, role));
+      const platformValue = choosePlatform(role);
+      const canonicalPath = platformValue.canonicalPath;
+
+      const slotEntries = new Map<string, SlotScanEntry>();
+      for (const target of roleTargets) {
+        const entry = save.slotFiles.get(target.core)?.get(role);
+        if (entry !== undefined) {
+          slotEntries.set(target.core, entry);
+        }
+      }
+      const slotHashes = new Map<string, string>();
+      for (const [core, entry] of slotEntries) {
+        slotHashes.set(core, hashFileFresh(entry.path));
+      }
+
+      const prev = stateSave?.artifacts[role];
+      const H = prev?.hash;
+      const pHash = platformValue.hash;
+      const pPresent = platformValue.entry !== undefined;
+      const slotDistinctValues = new Set(slotHashes.values());
+      const newSlotValues = new Set(
+        [...slotDistinctValues].filter((hash) => hash !== H && hash !== pHash),
+      );
+      const platformDuplicateConflict =
+        pPresent &&
+        platformValue.duplicates.some(
+          (duplicate) => hashFileFresh(duplicate.path) !== pHash,
+        );
+
+      // Companion artifacts have their own deletion lifecycle. Deleting a
+      // companion removes only that companion, never the main save.
+      if (role !== "main" && prev !== undefined) {
+        const slotValues = [...slotEntries.values()];
+        const anySlotPresent = slotValues.length > 0;
+        const slotChanged = slotValues.some(
+          (entry) => hashFileFresh(entry.path) !== H,
+        );
+        let detectedBy: string | undefined;
+
+        if (prev.platformPresent && !pPresent) {
+          if (!(anySlotPresent && slotChanged)) {
+            detectedBy = "platform-absent";
+          }
+        } else if (pPresent && pHash === H) {
+          const activeCores = new Set(roleTargets.map((target) => target.core));
+          const disappeared = prev.slotTargets.filter(
+            (core) => activeCores.has(core) && !slotEntries.has(core),
+          );
+          if (disappeared.length > 0 && !slotChanged) {
+            detectedBy = `slot-target-absent:${disappeared[0]}`;
+          }
+        }
+
+        const pendingKey = `${save.key}|${role}`;
+        if (detectedBy !== undefined) {
+          if (!config.policy.enableDeletions) {
+            counts.observedDeletions += 1;
+            log({
+              level: "warn",
+              event: "observed_deletion",
+              key: save.key,
+              role,
+              detectedBy,
+            });
+            continue;
+          }
+
+          const pending = state.pendingDeletions[pendingKey];
+          if (pending === undefined) {
+            if (!dryRun) {
+              state.pendingDeletions[pendingKey] = {
+                firstSeen: nowIso,
+                detectedBy,
+              };
+              stateDirty = true;
+            }
+            log({
+              level: "info",
+              event: "deletion_pending",
+              key: save.key,
+              role,
+              detectedBy,
+            });
+            continue;
+          }
+
+          const elapsedMs = nowDate.getTime() - Date.parse(pending.firstSeen);
+          if (elapsedMs < config.policy.deletionGraceSeconds * 1000) {
+            log({ level: "info", event: "deletion_waiting", key: save.key, role });
+            continue;
+          }
+
+          const filesToDelete = new Set<string>();
+          for (const entry of platformValue.duplicates) {
+            filesToDelete.add(entry.path);
+          }
+          if (platformValue.entry !== undefined) {
+            filesToDelete.add(platformValue.entry.path);
+          }
+          for (const entry of slotEntries.values()) {
+            filesToDelete.add(entry.path);
+          }
+
+          for (const filePath of filesToDelete) {
+            if (!existsSync(filePath)) {
+              continue;
+            }
+            const isSlot = filePath.startsWith(config.trees.slot.root + path.sep);
+            quarantineFile("deleted", filePath, {
+              action: "deleted-companion",
+              platform: save.platform,
+              stem: save.stem,
+              side: isSlot ? "slot" : "platform",
+              core: isSlot
+                ? path.relative(config.trees.slot.root, filePath).split(path.sep)[0]
+                : undefined,
+            });
+            unlinkFile(filePath);
+            counts.deleted += 1;
+            observedHashes.delete(filePath);
+          }
+
+          removeArtifactState(save, role);
+          delete state.pendingDeletions[pendingKey];
+          stateDirty = true;
+          log({ level: "info", event: "deleted_companion", key: save.key, role });
+          continue;
+        }
+
+        if (state.pendingDeletions[pendingKey] !== undefined) {
+          delete state.pendingDeletions[pendingKey];
+          stateDirty = true;
+          log({ level: "info", event: "deletion_cancelled", key: save.key, role });
+        }
+      }
+
+      const writeToAll = (
+        winnerHash: string,
+        winnerBytes: Buffer,
+        options?: { winnerSource?: string; conflicts?: boolean },
+      ): void => {
+        // Platform side (canonical path).
+        ensureFile(canonicalPath, winnerHash, winnerBytes, false);
+
+        // Slot targets.
+        for (const target of roleTargets) {
+          const targetPath = slotPathFor(
+            config.trees.slot.root,
+            target,
+            save.stem,
+            role,
+          );
+          const existingEntry = slotEntries.get(target.core);
+          const existingPath = existingEntry?.path ?? targetPath;
+          const existingHash = slotHashes.get(target.core);
+          if (existingEntry !== undefined && existingHash === winnerHash && existingPath === targetPath) {
+            continue;
+          }
+          const isRepair = existingEntry === undefined;
+          if (existingEntry !== undefined && existingPath !== targetPath) {
+            quarantineOnce("conflicts", existingPath, {
+              action: "slot-path-converge",
+              platform: save.platform,
+              stem: save.stem,
+              side: "slot",
+              core: target.core,
+            });
+            unlinkFile(existingPath);
+          }
+          ensureFile(targetPath, winnerHash, winnerBytes, isRepair);
+        }
+
+        // Platform path convergence and duplicate cleanup.
+        if (platformValue.entry !== undefined && platformValue.entry.path !== canonicalPath) {
+          quarantineOnce("conflicts", platformValue.entry.path, {
+            action: "platform-path-converge",
+            platform: save.platform,
+            stem: save.stem,
+            side: "platform",
+          });
+          unlinkFile(platformValue.entry.path);
+        }
+        for (const duplicate of platformValue.duplicates) {
+          if (duplicate.path === canonicalPath) {
+            continue;
+          }
+          const duplicateHash = hashFileFresh(duplicate.path);
+          quarantineOnce("conflicts", duplicate.path, {
+            action: duplicateHash === winnerHash ? "platform-duplicate" : "conflict",
+            platform: save.platform,
+            stem: save.stem,
+            side: "platform",
+          });
+          unlinkFile(duplicate.path);
+        }
+
+        if (options?.winnerSource !== undefined) {
+          void options.winnerSource;
+        }
+      };
+
+      const quarantineLosers = (winnerHash: string): void => {
+        if (platformValue.entry !== undefined && platformValue.hash !== winnerHash) {
+          quarantineOnce("conflicts", platformValue.entry.path, {
+            action: "conflict",
+            platform: save.platform,
+            stem: save.stem,
+            side: "platform",
+          });
+        }
+        for (const duplicate of platformValue.duplicates) {
+          if (hashFileFresh(duplicate.path) !== winnerHash) {
+            quarantineOnce("conflicts", duplicate.path, {
+              action: "conflict",
+              platform: save.platform,
+              stem: save.stem,
+              side: "platform",
+            });
+          }
+        }
+        for (const [core, entry] of slotEntries) {
+          const hash = slotHashes.get(core);
+          if (hash !== undefined && hash !== winnerHash) {
+            quarantineOnce("conflicts", entry.path, {
+              action: "conflict",
+              platform: save.platform,
+              stem: save.stem,
+              side: "slot",
+              core,
+            });
+          }
+        }
+      };
+
+      // Both sides absent.
+      if (!pPresent && slotEntries.size === 0) {
+        if (prev !== undefined) {
+          removeArtifactState(save, role);
+        }
+        continue;
+      }
+
+      // Platform absent, slot present: new slot save.
+      if (!pPresent && slotEntries.size > 0) {
+        if (slotDistinctValues.size > 1) {
+          counts.conflicts += 1;
+          const winnerCore = roleTargets.find((target) => slotEntries.has(target.core))?.core;
+          const winnerHash = winnerCore === undefined ? undefined : slotHashes.get(winnerCore);
+          if (winnerCore === undefined || winnerHash === undefined) {
+            continue;
+          }
+          quarantineLosers(winnerHash);
+          const winnerEntry = slotEntries.get(winnerCore);
+          if (winnerEntry === undefined) {
+            continue;
+          }
+          const winnerBytes = readFileSync(winnerEntry.path);
+          writeToAll(winnerHash, winnerBytes, { conflicts: true });
+          setArtifactState(
+            save,
+            role,
+            winnerHash,
+            true,
+            roleTargets.map((target) => target.core),
+          );
+        } else {
+          const winnerHash = [...slotDistinctValues][0];
+          if (winnerHash === undefined) {
+            continue;
+          }
+          const winnerEntry = [...slotEntries.values()].find(
+            (entry) => hashFileFresh(entry.path) === winnerHash,
+          );
+          if (winnerEntry === undefined) {
+            continue;
+          }
+          const winnerBytes = readFileSync(winnerEntry.path);
+          writeToAll(winnerHash, winnerBytes);
+          setArtifactState(
+            save,
+            role,
+            winnerHash,
+            true,
+            roleTargets.map((target) => target.core),
+          );
+        }
+        continue;
+      }
+
+      // Platform present.
+      if (pHash === undefined) {
+        continue;
+      }
+
+      if (newSlotValues.size === 0 && !platformDuplicateConflict) {
+        const platformBytes = readFileSync(platformValue.entry!.path);
+        writeToAll(pHash, platformBytes);
+        setArtifactState(
+          save,
+          role,
+          pHash,
+          true,
+          roleTargets.map((target) => target.core),
+        );
+        continue;
+      }
+
+      const platformChanged = H === undefined || pHash !== H;
+
+      if (
+        !platformChanged &&
+        newSlotValues.size === 1 &&
+        !platformDuplicateConflict
+      ) {
+        const winnerHash = [...newSlotValues][0];
+        if (winnerHash === undefined) {
+          continue;
+        }
+        const winnerEntry = [...slotEntries.values()].find(
+          (entry) => hashFileFresh(entry.path) === winnerHash,
+        );
+        if (winnerEntry === undefined) {
+          continue;
+        }
+        const winnerBytes = readFileSync(winnerEntry.path);
+        writeToAll(winnerHash, winnerBytes);
+        setArtifactState(
+          save,
+          role,
+          winnerHash,
+          true,
+          roleTargets.map((target) => target.core),
+        );
+        continue;
+      }
+
+      // Conflict.
+      counts.conflicts += 1;
+      let winnerHash = pHash;
+      let winnerEntryPath = platformValue.entry!.path;
+
+      if (
+        config.policy.conflict === "prefer-slot" &&
+        newSlotValues.size === 1
+      ) {
+        const slotWinnerHash = [...newSlotValues][0];
+        if (slotWinnerHash !== undefined) {
+          const slotWinner = [...slotEntries.values()].find(
+            (entry) => hashFileFresh(entry.path) === slotWinnerHash,
+          );
+          if (slotWinner !== undefined) {
+            winnerHash = slotWinnerHash;
+            winnerEntryPath = slotWinner.path;
+          }
+        }
+      }
+
+      quarantineLosers(winnerHash);
+      const winnerBytes = readFileSync(winnerEntryPath);
+      writeToAll(winnerHash, winnerBytes, { conflicts: true });
+      setArtifactState(
+        save,
+        role,
+        winnerHash,
+        true,
+        roleTargets.map((target) => target.core),
+      );
+      log({
+        level: "warn",
+        event: "conflict",
+        key: save.key,
+        role,
+        winnerHash,
+        policy: config.policy.conflict,
+      });
+    }
+    } catch (error) {
+      counts.errors += 1;
+      const message = error instanceof Error ? error.message : String(error);
+      warnings.push(`Error processing save '${save.key}': ${message}`);
+      log({ level: "error", event: "save_error", key: save.key, message });
+    } finally {
+      if (!dryRun && stateDirty) {
+        saveState(config.state.file, state);
+        stateDirty = false;
+      }
+    }
+  }
+
+  processSyncthingConflicts();
+
+  if (!dryRun) {
+    const groups = new Map<string, ManifestEntry[]>();
+    for (const entry of manifestEntries) {
+      const list = groups.get(entry.kind) ?? [];
+      list.push(entry);
+      groups.set(entry.kind, list);
+    }
+    for (const [kind, entries] of groups) {
+      const directory = path.join(config.state.stagingDir, kind, timestamp);
+      mkdirSync(directory, { recursive: true });
+      atomicWriteFile(
+        path.join(directory, "manifest.json"),
+        Buffer.from(`${JSON.stringify({ timestamp, entries }, null, 2)}\n`, "utf8"),
+      );
+    }
+  }
+
+  const finishedAt = new Date().toISOString();
+  const summary: RunSummary = {
+    trigger,
+    startedAt: nowIso,
+    finishedAt,
+    counts,
+    unresolved: unresolvedList,
+    warnings,
+    layoutFrozen: false,
+  };
+
+  state.lastRun = {
+    startedAt: nowIso,
+    finishedAt,
+    trigger,
+    counts: { ...counts },
+  };
+
+  if (!dryRun) {
+    saveState(config.state.file, state);
+  }
+
+  return { summary, state };
+}
+
+function identifyPlatformIdentity(
+  mapping: Mapping,
+  entry: PlatformScanEntry,
+): { variant: string; role: string } | undefined {
+  return identifyPlatformFile(mapping, entry.platform, entry.extension);
+}
+
+function detectLayoutFreeze(
+  config: ResolvedConfig,
+  mapping: Mapping,
+  state: StateFile,
+  scan: TreeScanResult,
+): { frozen: boolean; reasons: string[] } {
+  const reasons: string[] = [];
+
+  if (scan.unexpectedSlotFiles.length > 0) {
+    reasons.push(
+      `Found ${scan.unexpectedSlotFiles.length} save file(s) outside the expected core-folder layout: ` +
+        scan.unexpectedSlotFiles.slice(0, 3).join(", "),
+    );
+  }
+
+  const unknownCoreFiles = scan.slotFiles.filter(
+    (entry) => resolveCore(mapping, entry.coreFolder) === undefined,
+  );
+
+  let knownRefs = 0;
+  let missingRefs = 0;
+  const missingExamples: string[] = [];
+
+  for (const saveState of Object.values(state.saves)) {
+    const targets = platformTargets(mapping, saveState.platform, variantArg(saveState.variant)) ?? [];
+    for (const [role, artifact] of Object.entries(saveState.artifacts)) {
+      for (const core of artifact.slotTargets) {
+        const target = targets.find((candidate) => candidate.core === core);
+        if (target === undefined || !targetSupportsRole(target, role)) {
+          continue;
+        }
+        knownRefs += 1;
+        const expected = slotPathFor(config.trees.slot.root, target, saveState.stem, role);
+        if (!existsSync(expected)) {
+          missingRefs += 1;
+          if (missingExamples.length < 3) {
+            missingExamples.push(expected);
+          }
+        }
+      }
+    }
+  }
+
+  if (
+    knownRefs > 0 &&
+    missingRefs >= 3 &&
+    missingRefs >= knownRefs * 0.5 &&
+    (scan.unexpectedSlotFiles.length > 0 || unknownCoreFiles.length > 0)
+  ) {
+    reasons.push(
+      `Many previously present Slot saves are missing (${missingRefs}/${knownRefs}) while unexpected layout files appeared: ` +
+        missingExamples.join(", "),
+    );
+  }
+
+  return { frozen: reasons.length > 0, reasons };
+}
