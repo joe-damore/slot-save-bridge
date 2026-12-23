@@ -1,3 +1,3 @@
-# Syncthing Slots Save Resolver
+# Slots Save Bridge
 
-Improve Syncthing interop with Slot's counterintuitive save file structure
+Improve Syncthing interop with Slot-for-Android's counterintuitive save organization.
