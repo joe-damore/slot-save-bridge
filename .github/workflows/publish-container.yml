@@ -15,20 +15,36 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    environment: release
 
     steps:
+      # Dynamic tag while the tooling is not yet SHA-pinned.
+      - name: Validate publishing ref
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [ "${REF}" != "refs/heads/master" ]; then
+            echo "Publish must run from refs/heads/master (got ${REF})" >&2
+            exit 1
+          fi
+
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
 
       - name: Set image name
         id: image
         run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        # v3
+        uses: >-
+          docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        # v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -36,7 +52,8 @@ jobs:
 
       - name: Build and push
         id: build
-        uses: docker/build-push-action@v6
+        # v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
         with:
           context: .
           file: ./Containerfile
@@ -46,7 +63,8 @@ jobs:
             ${{ steps.image.outputs.name }}:${{ github.sha }}
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@v3
+        # v3
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac
         with:
           cosign-release: 'v2.4.1'
 
@@ -61,10 +79,10 @@ jobs:
           IMAGE: ${{ steps.image.outputs.name }}
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          IDENTITY="https://github.com/${GITHUB_REPOSITORY}"
-          IDENTITY="${IDENTITY}/.github/workflows/publish-container.yml@"
+          IDENTITY="https://github.com/${GITHUB_REPOSITORY}/.github"
+          IDENTITY="${IDENTITY}/workflows/publish-container.yml@${GITHUB_REF}"
           cosign verify \
-            --certificate-identity-regexp "^${IDENTITY}" \
+            --certificate-identity "${IDENTITY}" \
             --certificate-oidc-issuer \
               https://token.actions.githubusercontent.com \
             "${IMAGE}@${DIGEST}"
