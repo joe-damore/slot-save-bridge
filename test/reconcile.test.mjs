@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, unlinkSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { emptyState, loadState } from "../dist/state.js";
 import { makeEnv } from "../support/env.mjs";
@@ -464,4 +464,166 @@ test("recognized Syncthing conflict files are quarantined and removed", () => {
         text(env.read(path.join(conflictsRoot, file))) === "conflict",
     ),
   );
+});
+
+test("shared physical Slot targets freeze instead of overwriting", () => {
+  const env = makeEnv(["gb", "gbc"]);
+  const gbFile = path.join(env.platformDir("gb"), "Foo.srm");
+  const gbcFile = path.join(env.platformDir("gbc"), "Foo.srm");
+  env.write(gbFile, "gb-data");
+  env.write(gbcFile, "gbc-data");
+
+  const result = env.run(emptyState(), { now: T0 });
+
+  assert.equal(result.summary.layoutFrozen, true);
+  assert.ok(result.summary.counts.errors > 0);
+  assert.ok(
+    result.summary.warnings.some((warning) =>
+      warning.includes("same physical target"),
+    ),
+  );
+  assert.equal(env.exists(env.slotPath("mGBA", "Foo.srm")), false);
+  assert.equal(env.exists(env.slotPath("Gambatte", "Foo.srm")), false);
+  assert.equal(text(env.read(gbFile)), "gb-data");
+  assert.equal(text(env.read(gbcFile)), "gbc-data");
+});
+
+test("duplicate Slot files are quarantined rather than silently overwritten", () => {
+  const env = makeEnv(["neogeo"]);
+  const platformFile = path.join(env.platformDir("neogeo"), "aaa.fs");
+  const canonicalSlot = env.slotPath("FinalBurn Neo", "fbneo", "aaa.fs");
+  const duplicateSlot = env.slotPath("FinalBurn Neo", "aaa.fs");
+  env.write(platformFile, "platform-data");
+  env.write(canonicalSlot, "canonical-dupe");
+  env.write(duplicateSlot, "root-dupe");
+
+  const result = env.run(emptyState(), { now: T0 });
+
+  assert.ok(result.summary.counts.conflicts >= 1);
+  assert.equal(text(env.read(canonicalSlot)), "platform-data");
+  assert.equal(env.exists(duplicateSlot), false);
+
+  const { config } = env.load();
+  const conflictsRoot = path.join(config.state.stagingDir, "conflicts");
+  const files = env.findFiles(conflictsRoot);
+  const quarantined = files
+    .filter((file) => file.includes("aaa.fs"))
+    .map((file) => text(env.read(path.join(conflictsRoot, file))));
+  assert.ok(quarantined.includes("canonical-dupe"));
+  assert.ok(quarantined.includes("root-dupe"));
+});
+
+test("a target changing during reconciliation aborts destructive follow-up", () => {
+  const env = makeEnv(["gba"]);
+  const platformFile = path.join(env.platformDir("gba"), "Foo.srm");
+  env.write(platformFile, "base");
+
+  const first = env.run(emptyState(), { now: T0 });
+  const originalHash = first.state.saves["gba|foo|default"].artifacts.main.hash;
+  env.write(platformFile, "platform-new");
+
+  const targetPath = env.slotPath("mGBA", "Foo.srm");
+  let changed = false;
+  const second = env.run(first.state, {
+    now: new Date(T0.getTime() + 1000),
+    beforeWriteCheck(destination) {
+      if (!changed && destination === targetPath) {
+        env.write(destination, "mid-write");
+        changed = true;
+      }
+    },
+  });
+
+  assert.equal(changed, true);
+  assert.ok(second.summary.counts.errors > 0);
+  assert.equal(second.summary.counts.deleted, 0);
+  assert.equal(
+    second.state.saves["gba|foo|default"].artifacts.main.hash,
+    originalHash,
+  );
+  assert.equal(text(env.read(targetPath)), "mid-write");
+  assert.equal(text(env.read(env.slotPath("gpSP", "Foo.srm"))), "base");
+});
+
+test("an incomplete Slot scan freezes destructive reconciliation", () => {
+  const env = makeEnv(["gba"]);
+  const platformFile = path.join(env.platformDir("gba"), "Foo.srm");
+  env.write(platformFile, "base");
+  const first = env.run(emptyState(), { now: T0 });
+
+  rmSync(env.slotRoot, { recursive: true, force: true });
+  const second = env.run(first.state, {
+    now: new Date(T0.getTime() + 62_000),
+  });
+
+  assert.equal(second.summary.incompleteScan, true);
+  assert.ok(second.summary.counts.errors > 0);
+  assert.equal(second.summary.counts.deleted, 0);
+  assert.equal(env.exists(platformFile), true);
+});
+
+test("a directory at a target path is reported as a save error", () => {
+  const env = makeEnv(["gba"]);
+  env.write(path.join(env.platformDir("gba"), "Foo.srm"), "base");
+  mkdirSync(env.slotPath("mGBA", "Foo.srm"), { recursive: true });
+
+  const result = env.run(emptyState(), { now: T0 });
+
+  assert.ok(result.summary.counts.errors > 0);
+  assert.equal(result.summary.layoutFrozen, false);
+});
+
+test("an empty save file freezes instead of triggering deletion", () => {
+  const env = makeEnv(["gba"]);
+  const platformFile = path.join(env.platformDir("gba"), "Foo.srm");
+  env.write(platformFile, "base");
+  const first = env.run(emptyState(), { now: T0 });
+
+  const emptySlot = env.slotPath("gpSP", "Foo.srm");
+  env.write(emptySlot, "");
+  const second = env.run(first.state, {
+    now: new Date(T0.getTime() + 62_000),
+  });
+
+  assert.equal(second.summary.incompleteScan, true);
+  assert.ok(second.summary.counts.errors > 0);
+  assert.equal(second.summary.counts.deleted, 0);
+  assert.ok(
+    second.summary.warnings.some((warning) =>
+      warning.includes("Empty save file"),
+    ),
+  );
+  assert.equal(text(env.read(platformFile)), "base");
+  assert.equal(text(env.read(env.slotPath("mGBA", "Foo.srm"))), "base");
+  assert.equal(env.exists(emptySlot), true);
+});
+
+test("an oversized save file freezes instead of triggering deletion", () => {
+  const env = makeEnv(["gba"]);
+  const configPath = path.join(env.root, "config.json");
+  const config = JSON.parse(readFileSync(configPath, "utf8"));
+  config.policy.maxSaveBytes = 16;
+  env.write(configPath, JSON.stringify(config, null, 2));
+
+  const platformFile = path.join(env.platformDir("gba"), "Foo.srm");
+  env.write(platformFile, "base");
+  const first = env.run(emptyState(), { now: T0 });
+
+  const oversizedSlot = env.slotPath("gpSP", "Foo.srm");
+  env.write(oversizedSlot, "this-save-is-way-too-large");
+  const second = env.run(first.state, {
+    now: new Date(T0.getTime() + 62_000),
+  });
+
+  assert.equal(second.summary.incompleteScan, true);
+  assert.ok(second.summary.counts.errors > 0);
+  assert.equal(second.summary.counts.deleted, 0);
+  assert.ok(
+    second.summary.warnings.some((warning) =>
+      warning.includes("maxSaveBytes"),
+    ),
+  );
+  assert.equal(text(env.read(platformFile)), "base");
+  assert.equal(text(env.read(env.slotPath("mGBA", "Foo.srm"))), "base");
+  assert.equal(env.exists(oversizedSlot), true);
 });

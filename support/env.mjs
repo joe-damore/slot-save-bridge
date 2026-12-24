@@ -81,6 +81,7 @@ export function makeEnv(platforms = ["gba", "ngp", "neogeo"]) {
         now: options.now,
         trigger: options.trigger,
         log: options.log,
+        beforeWriteCheck: options.beforeWriteCheck,
       });
     },
     findFiles(directory) {

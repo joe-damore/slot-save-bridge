@@ -125,7 +125,13 @@ function runCommand(options: RunCommandOptions): number {
     });
 
     console.log(JSON.stringify(result.summary, null, 2));
-    return result.summary.layoutFrozen ? 2 : 0;
+    if (result.summary.layoutFrozen) {
+      return 2;
+    }
+    if (result.summary.counts.errors > 0 || result.summary.incompleteScan) {
+      return 1;
+    }
+    return 0;
   } catch (error) {
     return reportError(error);
   } finally {

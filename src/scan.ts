@@ -31,6 +31,7 @@ export interface TreeScanResult {
   syncthingConflictFiles: string[];
   unexpectedSlotFiles: string[];
   warnings: string[];
+  errors: string[];
 }
 
 function isSkippedName(name: string): boolean {
@@ -57,7 +58,7 @@ function isRecognizedSyncConflict(fileName: string, mapping: Mapping): boolean {
 
 function checkSize(
   filePath: string,
-  warnings: string[],
+  errors: string[],
   maxSaveBytes: number,
 ): number | undefined {
   let size: number;
@@ -65,15 +66,17 @@ function checkSize(
     size = statSync(filePath).size;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    warnings.push(`Cannot stat '${filePath}': ${message}`);
+    errors.push(`Cannot stat '${filePath}': ${message}`);
     return undefined;
   }
   if (size === 0) {
-    warnings.push(`Skipping empty file: ${filePath}`);
+    errors.push(`Empty save file cannot be reconciled safely: ${filePath}`);
     return undefined;
   }
   if (size > maxSaveBytes) {
-    warnings.push(`Skipping file over maxSaveBytes (${size}): ${filePath}`);
+    errors.push(
+      `Save file exceeds maxSaveBytes (${size} > ${maxSaveBytes}): ${filePath}`,
+    );
     return undefined;
   }
   return size;
@@ -96,7 +99,7 @@ function walkSlotDir(
     entries = readdirSync(currentDir, { withFileTypes: true });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    result.warnings.push(`Cannot read directory '${currentDir}': ${message}`);
+    result.errors.push(`Cannot read directory '${currentDir}': ${message}`);
     return;
   }
 
@@ -131,7 +134,7 @@ function walkSlotDir(
       continue;
     }
 
-    const size = checkSize(entryPath, result.warnings, config.policy.maxSaveBytes);
+    const size = checkSize(entryPath, result.errors, config.policy.maxSaveBytes);
     if (size === undefined) {
       continue;
     }
@@ -156,6 +159,7 @@ export function scanTrees(config: ResolvedConfig, mapping: Mapping): TreeScanRes
     syncthingConflictFiles: [],
     unexpectedSlotFiles: [],
     warnings: [],
+    errors: [],
   };
 
   walkSlotDir(config.trees.slot.root, [], result, config, mapping);
@@ -166,7 +170,7 @@ export function scanTrees(config: ResolvedConfig, mapping: Mapping): TreeScanRes
       entries = readdirSync(tree.dir, { withFileTypes: true });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      result.warnings.push(`Cannot read platform directory '${tree.dir}': ${message}`);
+      result.errors.push(`Cannot read platform directory '${tree.dir}': ${message}`);
       continue;
     }
 
@@ -188,7 +192,7 @@ export function scanTrees(config: ResolvedConfig, mapping: Mapping): TreeScanRes
         continue;
       }
 
-      const size = checkSize(entryPath, result.warnings, config.policy.maxSaveBytes);
+      const size = checkSize(entryPath, result.errors, config.policy.maxSaveBytes);
       if (size === undefined) {
         continue;
       }

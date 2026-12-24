@@ -53,6 +53,7 @@ export interface RunSummary {
   unresolved: string[];
   warnings: string[];
   layoutFrozen: boolean;
+  incompleteScan: boolean;
 }
 
 export interface ReconcileOptions {
@@ -65,6 +66,7 @@ export interface ReconcileOptions {
   now?: Date;
   trigger?: string;
   log?: (entry: Record<string, unknown>) => void;
+  beforeWriteCheck?: (targetPath: string) => void;
 }
 
 export interface ReconcileResult {
@@ -78,7 +80,7 @@ interface LogicalSave {
   stem: string;
   variant: string;
   platformFiles: Map<string, PlatformScanEntry[]>;
-  slotFiles: Map<string, Map<string, SlotScanEntry>>;
+  slotFiles: Map<string, Map<string, SlotScanEntry[]>>;
 }
 
 interface ManifestEntry {
@@ -193,6 +195,7 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
   const trigger = options.trigger ?? "manual";
   const log = options.log ?? (() => undefined);
   const overrides = options.overrides ?? loadOverrides(config.state.overridesFile);
+  const beforeWriteCheck = options.beforeWriteCheck;
 
   const counts: RunCounts = {
     copied: 0,
@@ -213,6 +216,28 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
     log({ level: "warn", event: "scan_warning", message: warning });
   }
 
+  if (scan.errors.length > 0) {
+    counts.errors += 1;
+    for (const error of scan.errors) {
+      warnings.push(error);
+      log({ level: "error", event: "scan_incomplete", message: error });
+    }
+    log({ level: "error", event: "scan_incomplete", message: "Run aborted without changes; incomplete scans cannot be reconciled safely" });
+    return {
+      summary: {
+        trigger,
+        startedAt: nowIso,
+        finishedAt: new Date().toISOString(),
+        counts,
+        unresolved: [],
+        warnings,
+        layoutFrozen: false,
+        incompleteScan: true,
+      },
+      state,
+    };
+  }
+
   const layoutCheck = detectLayoutFreeze(config, mapping, state, scan);
   if (layoutCheck.frozen) {
     counts.errors += 1;
@@ -230,6 +255,7 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
         unresolved: [],
         warnings,
         layoutFrozen: true,
+        incompleteScan: false,
       },
       state,
     };
@@ -238,13 +264,35 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
   const romIndex = options.romIndex ?? loadOrBuildRomIndex(config, mapping, { writeCache: !dryRun });
 
   const observedHashes = new Map<string, string>();
+  const hashFailures: string[] = [];
   for (const entry of [...scan.slotFiles, ...scan.platformFiles]) {
     try {
       observedHashes.set(entry.path, hashFileFresh(entry.path));
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      warnings.push(`Cannot hash '${entry.path}': ${message}`);
+      hashFailures.push(`Cannot hash '${entry.path}': ${message}`);
     }
+  }
+  if (hashFailures.length > 0) {
+    counts.errors += 1;
+    for (const failure of hashFailures) {
+      warnings.push(failure);
+      log({ level: "error", event: "scan_incomplete", message: failure });
+    }
+    log({ level: "error", event: "scan_incomplete", message: "Run aborted without changes; scanned files could not be read" });
+    return {
+      summary: {
+        trigger,
+        startedAt: nowIso,
+        finishedAt: new Date().toISOString(),
+        counts,
+        unresolved: [],
+        warnings,
+        layoutFrozen: false,
+        incompleteScan: true,
+      },
+      state,
+    };
   }
 
   const rawSlotStems = new Map<string, Set<string>>();
@@ -430,6 +478,7 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
   };
 
   const saves = new Map<string, LogicalSave>();
+  const pendingAttributions = new Map<string, string>();
   const getSave = (platform: string, stem: string, variant: string): LogicalSave => {
     const key = saveKey(platform, stem, variant);
     const existing = saves.get(key);
@@ -510,16 +559,15 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
     if (attribution.source === "rom" || attribution.source === "override") {
       const key = attributionKey(attribution.resolvedCore, entry.stem);
       if (state.attribution[key] !== attribution.platform) {
-        state.attribution[key] = attribution.platform;
-        stateDirty = true;
+        pendingAttributions.set(key, attribution.platform);
       }
     }
 
     const save = getSave(attribution.platform, entry.stem, attribution.variant);
-    const byRole = save.slotFiles.get(target.core) ?? new Map<string, SlotScanEntry>();
-    if (!byRole.has(role)) {
-      byRole.set(role, entry);
-    }
+    const byRole = save.slotFiles.get(target.core) ?? new Map<string, SlotScanEntry[]>();
+    const entries = byRole.get(role) ?? [];
+    entries.push(entry);
+    byRole.set(role, entries);
     save.slotFiles.set(target.core, byRole);
   }
 
@@ -586,6 +634,111 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
     }
     return base;
   };
+
+  const rolesForSave = (save: LogicalSave): Set<string> => {
+    const roles = new Set<string>(["main"]);
+    const canonical = platformCanonical(mapping, save.platform, variantArg(save.variant));
+    for (const role of canonical?.companions ?? []) {
+      roles.add(role);
+    }
+    for (const role of save.platformFiles.keys()) {
+      roles.add(role);
+    }
+    for (const byRole of save.slotFiles.values()) {
+      for (const role of byRole.keys()) {
+        roles.add(role);
+      }
+    }
+    for (const role of Object.keys(getStateSave(save)?.artifacts ?? {})) {
+      roles.add(role);
+    }
+    return roles;
+  };
+
+  const physicalPathKey = (filePath: string): string =>
+    path.resolve(filePath).normalize("NFC").toLowerCase();
+
+  const detectTargetCollisions = (): string[] => {
+    const owners = new Map<string, { path: string; refs: string[] }>();
+    const add = (filePath: string, ref: string): void => {
+      const key = physicalPathKey(filePath);
+      const existing = owners.get(key);
+      if (existing === undefined) {
+        owners.set(key, { path: filePath, refs: [ref] });
+      } else if (!existing.refs.includes(ref)) {
+        existing.refs.push(ref);
+      }
+    };
+    for (const save of saves.values()) {
+      const targets = activeTargetsFor(save);
+      const roles = rolesForSave(save);
+      const platformTree = config.trees.platforms[save.platform];
+      const canonical = platformCanonical(mapping, save.platform, variantArg(save.variant));
+      for (const role of roles) {
+        for (const target of targets) {
+          if (!targetSupportsRole(target, role)) {
+            continue;
+          }
+          add(
+            slotPathFor(config.trees.slot.root, target, save.stem, role),
+            `${save.key} role '${role}' core '${target.core}'`,
+          );
+        }
+        if (platformTree !== undefined && canonical !== undefined) {
+          const platformSupportsRole =
+            role === "main" ||
+            (canonical.companions ?? []).some(
+              (companion) => companion.toLowerCase() === role.toLowerCase(),
+            );
+          if (platformSupportsRole) {
+            add(
+              platformPathFor(platformTree.dir, canonical, save.stem, role),
+              `${save.key} role '${role}' platform '${save.platform}'`,
+            );
+          }
+        }
+      }
+    }
+    const reasons: string[] = [];
+    for (const { path: filePath, refs } of owners.values()) {
+      if (refs.length > 1) {
+        reasons.push(
+          `Multiple logical saves resolve to the same physical target '${filePath}': ${refs.join(", ")}`,
+        );
+      }
+    }
+    return reasons;
+  };
+
+  const collisionReasons = detectTargetCollisions();
+  if (collisionReasons.length > 0) {
+    counts.errors += 1;
+    for (const reason of collisionReasons) {
+      warnings.push(reason);
+      log({ level: "error", event: "target_collision_freeze", message: reason });
+    }
+    log({ level: "error", event: "target_collision_freeze", message: "Run aborted without changes; separate the conflicting Slot target paths in the mapping" });
+    return {
+      summary: {
+        trigger,
+        startedAt: nowIso,
+        finishedAt: new Date().toISOString(),
+        counts,
+        unresolved: unresolvedList,
+        warnings,
+        layoutFrozen: true,
+        incompleteScan: false,
+      },
+      state,
+    };
+  }
+
+  for (const [key, platform] of pendingAttributions) {
+    if (state.attribution[key] !== platform) {
+      state.attribution[key] = platform;
+      stateDirty = true;
+    }
+  }
 
   const processSyncthingConflicts = (): void => {
     if (!config.policy.quarantineSyncthingConflicts) {
@@ -720,20 +873,21 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
     let deletionDetectedBy: string | undefined;
     if (prevMain !== undefined) {
       const mainPlatform = choosePlatform("main");
-      const slotMainEntries = new Map<string, SlotScanEntry | undefined>();
+      const slotMainEntries = new Map<string, SlotScanEntry[]>();
       for (const target of targets) {
-        slotMainEntries.set(target.core, save.slotFiles.get(target.core)?.get("main"));
+        slotMainEntries.set(
+          target.core,
+          save.slotFiles.get(target.core)?.get("main") ?? [],
+        );
       }
-      const presentSlotEntries = [...slotMainEntries.values()].filter(
-        (entry): entry is SlotScanEntry => entry !== undefined,
-      );
+      const presentSlotEntries = [...slotMainEntries.values()].flat();
       const anySlotPresent = presentSlotEntries.length > 0;
       const slotChanged = presentSlotEntries.some(
         (entry) => hashFileFresh(entry.path) !== prevMain.hash,
       );
       const rawUnresolvedSlotExists = targets.some(
         (target) =>
-          slotMainEntries.get(target.core) === undefined &&
+          (slotMainEntries.get(target.core)?.length ?? 0) === 0 &&
           rawSlotStems.get(target.core)?.has(normalizeName(save.stem)) === true,
       );
 
@@ -744,7 +898,7 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
       } else if (mainPlatform.entry && mainPlatform.hash === prevMain.hash) {
         const activeCores = new Set(targets.map((target) => target.core));
         const disappeared = prevMain.slotTargets.filter((core) => {
-          if (!activeCores.has(core) || slotMainEntries.get(core) !== undefined) {
+          if (!activeCores.has(core) || (slotMainEntries.get(core)?.length ?? 0) > 0) {
             return false;
           }
           return rawSlotStems.get(core)?.has(normalizeName(save.stem)) !== true;
@@ -798,8 +952,10 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
         }
       }
       for (const byRole of save.slotFiles.values()) {
-        for (const entry of byRole.values()) {
-          filesToDelete.add(entry.path);
+        for (const entries of byRole.values()) {
+          for (const entry of entries) {
+            filesToDelete.add(entry.path);
+          }
         }
       }
 
@@ -854,22 +1010,49 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
       const canonicalPath = platformValue.canonicalPath;
 
       const slotEntries = new Map<string, SlotScanEntry>();
+      const slotEntryLists = new Map<string, SlotScanEntry[]>();
+      const slotEntryHashes = new Map<string, string>();
+      const slotHashes = new Map<string, string>();
+      let slotDuplicateConflict = false;
       for (const target of roleTargets) {
-        const entry = save.slotFiles.get(target.core)?.get(role);
-        if (entry !== undefined) {
-          slotEntries.set(target.core, entry);
+        const entries = save.slotFiles.get(target.core)?.get(role) ?? [];
+        if (entries.length === 0) {
+          continue;
+        }
+        const canonicalSlotPath = slotPathFor(
+          config.trees.slot.root,
+          target,
+          save.stem,
+          role,
+        );
+        const sorted = [...entries].sort((a, b) => {
+          const aCanonical = a.path === canonicalSlotPath ? 0 : 1;
+          const bCanonical = b.path === canonicalSlotPath ? 0 : 1;
+          return aCanonical - bCanonical || a.path.localeCompare(b.path);
+        });
+        const primary = sorted[0];
+        if (primary === undefined) {
+          continue;
+        }
+        slotEntryLists.set(target.core, sorted);
+        slotEntries.set(target.core, primary);
+        const primaryHash = hashFileFresh(primary.path);
+        slotHashes.set(target.core, primaryHash);
+        for (const entry of sorted) {
+          const hash = entry === primary ? primaryHash : hashFileFresh(entry.path);
+          slotEntryHashes.set(entry.path, hash);
+          if (hash !== primaryHash) {
+            slotDuplicateConflict = true;
+          }
         }
       }
-      const slotHashes = new Map<string, string>();
-      for (const [core, entry] of slotEntries) {
-        slotHashes.set(core, hashFileFresh(entry.path));
-      }
+      const allSlotEntries = [...slotEntryLists.values()].flat();
 
       const prev = stateSave?.artifacts[role];
       const H = prev?.hash;
       const pHash = platformValue.hash;
       const pPresent = platformValue.entry !== undefined;
-      const slotDistinctValues = new Set(slotHashes.values());
+      const slotDistinctValues = new Set(slotEntryHashes.values());
       const newSlotValues = new Set(
         [...slotDistinctValues].filter((hash) => hash !== H && hash !== pHash),
       );
@@ -882,10 +1065,9 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
       // Companion artifacts have their own deletion lifecycle. Deleting a
       // companion removes only that companion, never the main save.
       if (role !== "main" && prev !== undefined) {
-        const slotValues = [...slotEntries.values()];
-        const anySlotPresent = slotValues.length > 0;
-        const slotChanged = slotValues.some(
-          (entry) => hashFileFresh(entry.path) !== H,
+        const anySlotPresent = allSlotEntries.length > 0;
+        const slotChanged = allSlotEntries.some(
+          (entry) => slotEntryHashes.get(entry.path) !== H,
         );
         let detectedBy: string | undefined;
 
@@ -949,7 +1131,7 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
           if (platformValue.entry !== undefined) {
             filesToDelete.add(platformValue.entry.path);
           }
-          for (const entry of slotEntries.values()) {
+          for (const entry of allSlotEntries) {
             filesToDelete.add(entry.path);
           }
 
@@ -986,13 +1168,49 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
         }
       }
 
+      const isTargetFresh = (targetPath: string): boolean => {
+        const currentExists = existsSync(targetPath);
+        const scannedHash = observedHashes.get(targetPath);
+        if (currentExists) {
+          let currentHash: string;
+          try {
+            currentHash = hashFileFresh(targetPath);
+          } catch {
+            return false;
+          }
+          return scannedHash !== undefined && scannedHash === currentHash;
+        }
+        return scannedHash === undefined;
+      };
+
       const writeToAll = (
         winnerHash: string,
         winnerBytes: Buffer,
         options?: { winnerSource?: string; conflicts?: boolean },
-      ): void => {
+      ): boolean => {
+        const destinations = new Set<string>([canonicalPath]);
+        for (const target of roleTargets) {
+          destinations.add(
+            slotPathFor(config.trees.slot.root, target, save.stem, role),
+          );
+        }
+        for (const destination of destinations) {
+          beforeWriteCheck?.(destination);
+          if (!isTargetFresh(destination)) {
+            log({
+              level: "warn",
+              event: "target_changed_during_run",
+              path: destination,
+            });
+            counts.skipped += 1;
+            return false;
+          }
+        }
+
         // Platform side (canonical path).
-        ensureFile(canonicalPath, winnerHash, winnerBytes, false);
+        if (!ensureFile(canonicalPath, winnerHash, winnerBytes, false)) {
+          return false;
+        }
 
         // Slot targets.
         for (const target of roleTargets) {
@@ -1002,24 +1220,47 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
             save.stem,
             role,
           );
-          const existingEntry = slotEntries.get(target.core);
-          const existingPath = existingEntry?.path ?? targetPath;
-          const existingHash = slotHashes.get(target.core);
-          if (existingEntry !== undefined && existingHash === winnerHash && existingPath === targetPath) {
+          const entries = slotEntryLists.get(target.core) ?? [];
+          const atCanonical = entries.find((entry) => entry.path === targetPath);
+          const existingHash = atCanonical === undefined
+            ? undefined
+            : slotEntryHashes.get(atCanonical.path);
+          if (atCanonical !== undefined && existingHash === winnerHash) {
             continue;
           }
-          const isRepair = existingEntry === undefined;
-          if (existingEntry !== undefined && existingPath !== targetPath) {
-            quarantineOnce("conflicts", existingPath, {
-              action: "slot-path-converge",
+          const isRepair = atCanonical === undefined;
+          if (!ensureFile(targetPath, winnerHash, winnerBytes, isRepair)) {
+            return false;
+          }
+        }
+
+        // All writes succeeded; converge duplicate Slot paths safely.
+        for (const target of roleTargets) {
+          const targetPath = slotPathFor(
+            config.trees.slot.root,
+            target,
+            save.stem,
+            role,
+          );
+          const entries = slotEntryLists.get(target.core) ?? [];
+          for (const entry of entries) {
+            if (entry.path === targetPath) {
+              continue;
+            }
+            const duplicateHash =
+              slotEntryHashes.get(entry.path) ?? hashFileFresh(entry.path);
+            quarantineOnce("conflicts", entry.path, {
+              action:
+                duplicateHash === winnerHash
+                  ? "slot-duplicate"
+                  : "conflict",
               platform: save.platform,
               stem: save.stem,
               side: "slot",
               core: target.core,
             });
-            unlinkFile(existingPath);
+            unlinkFile(entry.path);
           }
-          ensureFile(targetPath, winnerHash, winnerBytes, isRepair);
         }
 
         // Platform path convergence and duplicate cleanup.
@@ -1049,6 +1290,14 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
         if (options?.winnerSource !== undefined) {
           void options.winnerSource;
         }
+        return true;
+      };
+
+      const abortWriteFailure = (): void => {
+        counts.errors += 1;
+        const message = `Aborting save '${save.key}' role '${role}': a target changed during reconciliation`;
+        warnings.push(message);
+        log({ level: "error", event: "save_write_aborted", key: save.key, role });
       };
 
       const quarantineLosers = (winnerHash: string): void => {
@@ -1070,16 +1319,18 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
             });
           }
         }
-        for (const [core, entry] of slotEntries) {
-          const hash = slotHashes.get(core);
-          if (hash !== undefined && hash !== winnerHash) {
-            quarantineOnce("conflicts", entry.path, {
-              action: "conflict",
-              platform: save.platform,
-              stem: save.stem,
-              side: "slot",
-              core,
-            });
+        for (const [core, entries] of slotEntryLists) {
+          for (const entry of entries) {
+            const hash = slotEntryHashes.get(entry.path);
+            if (hash !== undefined && hash !== winnerHash) {
+              quarantineOnce("conflicts", entry.path, {
+                action: "conflict",
+                platform: save.platform,
+                stem: save.stem,
+                side: "slot",
+                core,
+              });
+            }
           }
         }
       };
@@ -1107,7 +1358,10 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
             continue;
           }
           const winnerBytes = readFileSync(winnerEntry.path);
-          writeToAll(winnerHash, winnerBytes, { conflicts: true });
+          if (!writeToAll(winnerHash, winnerBytes, { conflicts: true })) {
+            abortWriteFailure();
+            continue;
+          }
           setArtifactState(
             save,
             role,
@@ -1120,14 +1374,17 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
           if (winnerHash === undefined) {
             continue;
           }
-          const winnerEntry = [...slotEntries.values()].find(
-            (entry) => hashFileFresh(entry.path) === winnerHash,
+          const winnerEntry = allSlotEntries.find(
+            (entry) => slotEntryHashes.get(entry.path) === winnerHash,
           );
           if (winnerEntry === undefined) {
             continue;
           }
           const winnerBytes = readFileSync(winnerEntry.path);
-          writeToAll(winnerHash, winnerBytes);
+          if (!writeToAll(winnerHash, winnerBytes)) {
+            abortWriteFailure();
+            continue;
+          }
           setArtifactState(
             save,
             role,
@@ -1144,9 +1401,16 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
         continue;
       }
 
-      if (newSlotValues.size === 0 && !platformDuplicateConflict) {
+      if (
+        newSlotValues.size === 0 &&
+        !platformDuplicateConflict &&
+        !slotDuplicateConflict
+      ) {
         const platformBytes = readFileSync(platformValue.entry!.path);
-        writeToAll(pHash, platformBytes);
+        if (!writeToAll(pHash, platformBytes)) {
+          abortWriteFailure();
+          continue;
+        }
         setArtifactState(
           save,
           role,
@@ -1162,20 +1426,24 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
       if (
         !platformChanged &&
         newSlotValues.size === 1 &&
-        !platformDuplicateConflict
+        !platformDuplicateConflict &&
+        !slotDuplicateConflict
       ) {
         const winnerHash = [...newSlotValues][0];
         if (winnerHash === undefined) {
           continue;
         }
-        const winnerEntry = [...slotEntries.values()].find(
-          (entry) => hashFileFresh(entry.path) === winnerHash,
+        const winnerEntry = allSlotEntries.find(
+          (entry) => slotEntryHashes.get(entry.path) === winnerHash,
         );
         if (winnerEntry === undefined) {
           continue;
         }
         const winnerBytes = readFileSync(winnerEntry.path);
-        writeToAll(winnerHash, winnerBytes);
+        if (!writeToAll(winnerHash, winnerBytes)) {
+          abortWriteFailure();
+          continue;
+        }
         setArtifactState(
           save,
           role,
@@ -1193,12 +1461,13 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
 
       if (
         config.policy.conflict === "prefer-slot" &&
-        newSlotValues.size === 1
+        newSlotValues.size === 1 &&
+        !slotDuplicateConflict
       ) {
         const slotWinnerHash = [...newSlotValues][0];
         if (slotWinnerHash !== undefined) {
-          const slotWinner = [...slotEntries.values()].find(
-            (entry) => hashFileFresh(entry.path) === slotWinnerHash,
+          const slotWinner = allSlotEntries.find(
+            (entry) => slotEntryHashes.get(entry.path) === slotWinnerHash,
           );
           if (slotWinner !== undefined) {
             winnerHash = slotWinnerHash;
@@ -1209,7 +1478,10 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
 
       quarantineLosers(winnerHash);
       const winnerBytes = readFileSync(winnerEntryPath);
-      writeToAll(winnerHash, winnerBytes, { conflicts: true });
+      if (!writeToAll(winnerHash, winnerBytes, { conflicts: true })) {
+        abortWriteFailure();
+        continue;
+      }
       setArtifactState(
         save,
         role,
@@ -1267,6 +1539,7 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
     unresolved: unresolvedList,
     warnings,
     layoutFrozen: false,
+    incompleteScan: false,
   };
 
   state.lastRun = {

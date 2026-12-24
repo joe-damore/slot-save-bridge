@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync, unlinkSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, unlinkSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { defaultMappingPath, makeEnv } from "../support/env.mjs";
@@ -151,6 +151,30 @@ test("CLI corrupt state and bootstrap reset-state", () => {
   assert.equal(reset.status, 0);
   const stateFiles = readdirSync(path.join(env.root, "state"));
   assert.ok(stateFiles.some((name) => name.includes("bootstrap-backup")));
+});
+
+test("CLI per-save errors exit nonzero", () => {
+  const env = makeEnv(["gba"]);
+  env.write(path.join(env.platformDir("gba"), "Foo.srm"), "data");
+  mkdirSync(env.slotPath("mGBA", "Foo.srm"), { recursive: true });
+
+  const result = cli(["--config", configPath(env), "bootstrap"]);
+  assert.equal(result.status, 1);
+  const summary = readJson(result.stdout);
+  assert.ok(summary.counts.errors > 0);
+});
+
+test("CLI incomplete scan exits nonzero", () => {
+  const env = makeEnv(["gba"]);
+  env.write(path.join(env.platformDir("gba"), "Foo.srm"), "data");
+  assert.equal(cli(["--config", configPath(env), "bootstrap"]).status, 0);
+
+  env.write(env.slotPath("gpSP", "Foo.srm"), "");
+  const result = cli(["--config", configPath(env), "once"]);
+  assert.equal(result.status, 1);
+  const summary = readJson(result.stdout);
+  assert.equal(summary.incompleteScan, true);
+  assert.ok(summary.counts.errors > 0);
 });
 
 test("CLI layout freeze exits with code 2 and reports warning", () => {
