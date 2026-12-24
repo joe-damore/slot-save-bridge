@@ -16,6 +16,9 @@ import type { ResolvedConfig } from "./config.js";
 import type { Mapping } from "./mapping.js";
 import { normalizeName, titleOf } from "./slot.js";
 
+/**
+ * Index of ROM stems grouped by platform.
+ */
 export interface RomIndex {
   platforms: Map<string, Map<string, string>>;
 }
@@ -27,6 +30,14 @@ const cacheSchema = z.strictObject({
   platforms: z.record(z.string(), z.record(z.string(), z.string())),
 });
 
+/**
+ * Lists the ROM directories for one platform.
+ *
+ * @param config - Resolved bridge configuration.
+ * @param mapping - Loaded platform and core mapping.
+ * @param platformKey - Platform key to inspect.
+ * @returns Absolute or resolved ROM directories for the platform.
+ */
 function platformRomDirs(
   config: ResolvedConfig,
   mapping: Mapping,
@@ -48,6 +59,13 @@ function platformRomDirs(
   return [...names].map((name) => path.join(config.roms.base as string, name));
 }
 
+/**
+ * Collects and sorts all configured ROM directories.
+ *
+ * @param config - Resolved bridge configuration.
+ * @param mapping - Loaded platform and core mapping.
+ * @returns Sorted absolute ROM directory paths.
+ */
 export function collectRomDirs(config: ResolvedConfig, mapping: Mapping): string[] {
   const dirs = new Set<string>();
   for (const platformKey of Object.keys(mapping.platforms)) {
@@ -58,10 +76,23 @@ export function collectRomDirs(config: ResolvedConfig, mapping: Mapping): string
   return [...dirs].sort((a, b) => a.localeCompare(b));
 }
 
+/**
+ * Returns the path of the ROM index cache file.
+ *
+ * @param config - Resolved bridge configuration.
+ * @returns The cache file path.
+ */
 export function romIndexCachePath(config: ResolvedConfig): string {
   return path.join(config.state.dir, "rom-index.json");
 }
 
+/**
+ * Computes a cache signature from the mapping and ROM directories.
+ *
+ * @param mapping - Loaded platform and core mapping.
+ * @param dirs - ROM directories included in the index.
+ * @returns A hash used to detect cache invalidation.
+ */
 function computeSignature(mapping: Mapping, dirs: string[]): string {
   const signatureData = {
     mapping: createHash("sha256").update(JSON.stringify(mapping)).digest("hex"),
@@ -78,6 +109,15 @@ function computeSignature(mapping: Mapping, dirs: string[]): string {
   return createHash("sha256").update(JSON.stringify(signatureData)).digest("hex");
 }
 
+/**
+ * Recursively scans one ROM directory and records ROM stems.
+ *
+ * @param dir - Directory to scan.
+ * @param platformKey - Platform key for special cases.
+ * @param acceptedExtensions - Lowercase accepted ROM extensions.
+ * @param stems - Map that receives normalized stems.
+ * @returns Nothing.
+ */
 function scanRomDirectory(
   dir: string,
   platformKey: string,
@@ -125,6 +165,13 @@ function scanRomDirectory(
   }
 }
 
+/**
+ * Builds a ROM index by scanning all configured directories.
+ *
+ * @param config - Resolved bridge configuration.
+ * @param mapping - Loaded platform and core mapping.
+ * @returns The newly built ROM index.
+ */
 function buildFromDirs(
   config: ResolvedConfig,
   mapping: Mapping,
@@ -147,6 +194,15 @@ function buildFromDirs(
   return { platforms };
 }
 
+/**
+ * Writes the ROM index cache file.
+ *
+ * @param config - Resolved bridge configuration.
+ * @param platforms - Platform stem data to cache.
+ * @param signature - Cache signature to store.
+ * @param builtAt - ISO timestamp for the cache build.
+ * @throws When the cache file cannot be created or replaced.
+ */
 function writeCache(
   config: ResolvedConfig,
   platforms: RomIndex["platforms"],
@@ -173,6 +229,14 @@ function writeCache(
   renameSync(tempPath, cachePath);
 }
 
+/**
+ * Reads a ROM index cache when it is valid.
+ *
+ * @param config - Resolved bridge configuration.
+ * @param signature - Expected cache signature.
+ * @param now - Current time used to check cache age.
+ * @returns The cached index, or `undefined` when unusable.
+ */
 function readCache(
   config: ResolvedConfig,
   signature: string,
@@ -221,10 +285,25 @@ function readCache(
   return { platforms };
 }
 
+/**
+ * Builds a ROM index from the configured directories.
+ *
+ * @param config - Resolved bridge configuration.
+ * @param mapping - Loaded platform and core mapping.
+ * @returns The newly built ROM index.
+ */
 export function buildRomIndex(config: ResolvedConfig, mapping: Mapping): RomIndex {
   return buildFromDirs(config, mapping);
 }
 
+/**
+ * Loads a valid ROM index cache or builds a new index.
+ *
+ * @param config - Resolved bridge configuration.
+ * @param mapping - Loaded platform and core mapping.
+ * @param options - Optional cache and time controls.
+ * @returns The cached or newly built ROM index.
+ */
 export function loadOrBuildRomIndex(
   config: ResolvedConfig,
   mapping: Mapping,
@@ -253,6 +332,14 @@ export function loadOrBuildRomIndex(
   return built;
 }
 
+/**
+ * Looks up the ROM extension for a platform and stem.
+ *
+ * @param index - ROM index to search.
+ * @param platform - Platform key to search.
+ * @param stem - Save or ROM stem to normalize.
+ * @returns The recorded extension, or `undefined` if not found.
+ */
 export function romExtensionFor(
   index: RomIndex,
   platform: string,

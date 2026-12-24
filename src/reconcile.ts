@@ -33,6 +33,9 @@ import {
 } from "./slot.js";
 import { saveState, type StateArtifact, type StateFile, type StateSave } from "./state.js";
 
+/**
+ * Counters for actions taken during one reconciliation run.
+ */
 export interface RunCounts {
   copied: number;
   repaired: number;
@@ -45,6 +48,9 @@ export interface RunCounts {
   errors: number;
 }
 
+/**
+ * Summary of one reconciliation run.
+ */
 export interface RunSummary {
   trigger: string;
   startedAt: string;
@@ -56,6 +62,9 @@ export interface RunSummary {
   incompleteScan: boolean;
 }
 
+/**
+ * Inputs and optional controls for one reconciliation run.
+ */
 export interface ReconcileOptions {
   config: ResolvedConfig;
   mapping: Mapping;
@@ -69,11 +78,17 @@ export interface ReconcileOptions {
   beforeWriteCheck?: (targetPath: string) => void;
 }
 
+/**
+ * Reconciliation result with its summary and state snapshot.
+ */
 export interface ReconcileResult {
   summary: RunSummary;
   state: StateFile;
 }
 
+/**
+ * Collected files and metadata for one logical save.
+ */
 interface LogicalSave {
   key: string;
   platform: string;
@@ -83,6 +98,9 @@ interface LogicalSave {
   slotFiles: Map<string, Map<string, SlotScanEntry[]>>;
 }
 
+/**
+ * Quarantine manifest record for one moved file.
+ */
 interface ManifestEntry {
   kind: "conflicts" | "deleted";
   action: string;
@@ -95,26 +113,68 @@ interface ManifestEntry {
   hash: string;
 }
 
+/**
+ * Builds a normalized key for one logical save.
+ *
+ * @param platform - Platform name for the save.
+ * @param stem - Save file stem without the extension.
+ * @param variant - Platform variant name.
+ * @returns The normalized logical save key.
+ */
 function saveKey(platform: string, stem: string, variant: string): string {
   return `${platform}|${normalizeName(stem)}|${variant}`;
 }
 
+/**
+ * Converts a default variant name to an omitted argument value.
+ *
+ * @param variant - Variant name to convert.
+ * @returns The variant name, or `undefined` for the default variant.
+ */
 function variantArg(variant: string): string | undefined {
   return variant === "default" ? undefined : variant;
 }
 
+/**
+ * Replaces unsafe path characters in one path segment.
+ *
+ * @param value - Raw path segment text.
+ * @returns A safe path segment.
+ */
 function safePathPart(value: string): string {
   return value.replace(/[\\/]/g, "_").replace(/^\.+$/, "_") || "_";
 }
 
+/**
+ * Computes a SHA-256 hash for a byte buffer.
+ *
+ * @param data - Bytes to hash.
+ * @returns The lowercase hexadecimal hash.
+ */
 function hashBytes(data: Buffer): string {
   return createHash("sha256").update(data).digest("hex");
 }
 
+/**
+ * Reads and hashes a file from disk.
+ *
+ * @param filePath - File path to read.
+ * @returns The lowercase hexadecimal hash.
+ * @throws When the file cannot be read.
+ */
 function hashFileFresh(filePath: string): string {
   return hashBytes(readFileSync(filePath));
 }
 
+/**
+ * Builds the canonical Slot path for one target and role.
+ *
+ * @param slotRoot - Root directory of the Slot tree.
+ * @param target - Target core details.
+ * @param stem - Save file stem without the extension.
+ * @param role - Artifact role such as main or companion.
+ * @returns The full Slot save path.
+ */
 function slotPathFor(
   slotRoot: string,
   target: CoreTarget,
@@ -130,6 +190,15 @@ function slotPathFor(
   return path.join(directory, `${stem}.${extension}`);
 }
 
+/**
+ * Builds the canonical platform path for one role.
+ *
+ * @param platformDir - Directory of the platform tree.
+ * @param canonical - Canonical save settings for the platform.
+ * @param stem - Save file stem without the extension.
+ * @param role - Artifact role such as main or companion.
+ * @returns The full platform save path.
+ */
 function platformPathFor(
   platformDir: string,
   canonical: { main: string; companions?: string[] | undefined },
@@ -142,6 +211,13 @@ function platformPathFor(
   return path.join(platformDir, `${stem}.${extension}`);
 }
 
+/**
+ * Resolves the artifact role for a core target and extension.
+ *
+ * @param target - Target core details.
+ * @param extension - Save file extension to classify.
+ * @returns The role name, or `undefined` if the extension is unknown.
+ */
 function slotRoleForTarget(target: CoreTarget, extension: string): string | undefined {
   const lower = extension.toLowerCase();
   if (lower === target.saveExtension.toLowerCase()) {
@@ -153,6 +229,13 @@ function slotRoleForTarget(target: CoreTarget, extension: string): string | unde
   return undefined;
 }
 
+/**
+ * Checks whether a core target supports an artifact role.
+ *
+ * @param target - Target core details.
+ * @param role - Artifact role to check.
+ * @returns `true` when the target supports the role.
+ */
 function targetSupportsRole(target: CoreTarget, role: string): boolean {
   if (role === "main") {
     return true;
@@ -160,6 +243,13 @@ function targetSupportsRole(target: CoreTarget, role: string): boolean {
   return target.companions.some((companion) => companion.toLowerCase() === role.toLowerCase());
 }
 
+/**
+ * Writes a file atomically through a temporary file.
+ *
+ * @param filePath - Destination file path.
+ * @param data - Bytes to write.
+ * @throws When the temporary file or destination cannot be written.
+ */
 function atomicWriteFile(filePath: string, data: Buffer): void {
   const directory = path.dirname(filePath);
   mkdirSync(directory, { recursive: true });
@@ -187,6 +277,13 @@ function atomicWriteFile(filePath: string, data: Buffer): void {
   }
 }
 
+/**
+ * Reconciles Slot and platform save trees once.
+ *
+ * @param options - Configuration, state, and controls for the run.
+ * @returns The run summary and resulting state.
+ * @throws When override loading fails or an unexpected error escapes.
+ */
 export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
   const { config, mapping, state } = options;
   const dryRun = options.dryRun === true;
@@ -311,6 +408,15 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
   const quarantinedSources = new Set<string>();
   let stateDirty = false;
 
+  /**
+   * Copies a file to staging and records it in the manifest.
+   *
+   * @param kind - Staging kind for the file copy.
+   * @param sourcePath - Source file path to copy.
+   * @param meta - Metadata attached to the manifest record.
+   * @returns The staging path, or `undefined` in dry-run mode.
+   * @throws When the copy or hash verification fails.
+   */
   const quarantineFile = (
     kind: "conflicts" | "deleted",
     sourcePath: string,
@@ -384,6 +490,15 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
     return destination;
   };
 
+  /**
+   * Copies a file to staging only once per run.
+   *
+   * @param kind - Staging kind for the file copy.
+   * @param sourcePath - Source file path to copy.
+   * @param meta - Metadata attached to the manifest record.
+   * @returns The staging path, or `undefined` if already handled.
+   * @throws When the copy or hash verification fails.
+   */
   const quarantineOnce = (
     kind: "conflicts" | "deleted",
     sourcePath: string,
@@ -402,6 +517,13 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
     return quarantineFile(kind, sourcePath, meta);
   };
 
+  /**
+   * Removes a file unless the run is a dry run.
+   *
+   * @param filePath - File path to remove.
+   * @returns Nothing.
+   * @throws When the file cannot be removed.
+   */
   const unlinkFile = (filePath: string): void => {
     if (dryRun) {
       return;
@@ -411,6 +533,16 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
     }
   };
 
+  /**
+   * Writes one target file after a freshness check.
+   *
+   * @param targetPath - Destination file path.
+   * @param data - Bytes to write.
+   * @param expectedHash - Hash expected after the write.
+   * @param isRepair - Whether the write repairs a missing copy.
+   * @returns `true` on success, or `false` if the target changed.
+   * @throws When the write or verification fails.
+   */
   const writeTargetFile = (
     targetPath: string,
     data: Buffer,
@@ -457,6 +589,16 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
     return true;
   };
 
+  /**
+   * Ensures that a target file has the winner contents.
+   *
+   * @param targetPath - Destination file path.
+   * @param winnerHash - Hash of the winner contents.
+   * @param winnerBytes - Bytes of the winner contents.
+   * @param isRepair - Whether the write repairs a missing copy.
+   * @returns `true` on success, or `false` if the target changed.
+   * @throws When the write or verification fails.
+   */
   const ensureFile = (
     targetPath: string,
     winnerHash: string,
@@ -479,6 +621,14 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
 
   const saves = new Map<string, LogicalSave>();
   const pendingAttributions = new Map<string, string>();
+  /**
+   * Gets or creates a logical save entry.
+   *
+   * @param platform - Platform name for the save.
+   * @param stem - Save file stem without the extension.
+   * @param variant - Platform variant name.
+   * @returns The existing or newly created save entry.
+   */
   const getSave = (platform: string, stem: string, variant: string): LogicalSave => {
     const key = saveKey(platform, stem, variant);
     const existing = saves.get(key);
@@ -578,7 +728,19 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
     }
   }
 
+  /**
+   * Returns the saved state for a logical save.
+   *
+   * @param save - Logical save to inspect.
+   * @returns The saved state, or `undefined` if none exists.
+   */
   const getStateSave = (save: LogicalSave): StateSave | undefined => state.saves[save.key];
+  /**
+   * Gets or creates the saved state for a logical save.
+   *
+   * @param save - Logical save to update.
+   * @returns The existing or newly created state entry.
+   */
   const ensureStateSave = (save: LogicalSave): StateSave => {
     const existing = state.saves[save.key];
     if (existing !== undefined) {
@@ -593,6 +755,16 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
     state.saves[save.key] = created;
     return created;
   };
+  /**
+   * Stores state for one artifact role.
+   *
+   * @param save - Logical save to update.
+   * @param role - Artifact role name.
+   * @param hash - Hash of the reconciled content.
+   * @param platformPresent - Whether the platform copy exists.
+   * @param slotTargets - Core names that hold Slot copies.
+   * @returns Nothing.
+   */
   const setArtifactState = (
     save: LogicalSave,
     role: string,
@@ -610,6 +782,13 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
     stateSave.artifacts[role] = artifact;
     stateDirty = true;
   };
+  /**
+   * Removes state for one artifact role.
+   *
+   * @param save - Logical save to update.
+   * @param role - Artifact role to remove.
+   * @returns Nothing.
+   */
   const removeArtifactState = (save: LogicalSave, role: string): void => {
     const stateSave = state.saves[save.key];
     if (stateSave === undefined) {
@@ -622,6 +801,12 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
     stateDirty = true;
   };
 
+  /**
+   * Lists the active core targets for a logical save.
+   *
+   * @param save - Logical save to inspect.
+   * @returns Core targets after imposed-core filtering.
+   */
   const activeTargetsFor = (save: LogicalSave): CoreTarget[] => {
     const base = platformTargets(mapping, save.platform, variantArg(save.variant)) ?? [];
     if (base.length === 0) {
@@ -635,6 +820,12 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
     return base;
   };
 
+  /**
+   * Lists every artifact role known for a logical save.
+   *
+   * @param save - Logical save to inspect.
+   * @returns Role names found in files, mapping, and state.
+   */
   const rolesForSave = (save: LogicalSave): Set<string> => {
     const roles = new Set<string>(["main"]);
     const canonical = platformCanonical(mapping, save.platform, variantArg(save.variant));
@@ -655,11 +846,30 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
     return roles;
   };
 
+  /**
+   * Builds a normalized key for a physical path.
+   *
+   * @param filePath - File path to normalize.
+   * @returns A resolved, NFC-normalized, lowercase path key.
+   */
   const physicalPathKey = (filePath: string): string =>
     path.resolve(filePath).normalize("NFC").toLowerCase();
 
+  /**
+   * Finds physical targets claimed by more than one logical save.
+   *
+   * @returns Actionable collision messages, or an empty array.
+   */
   const detectTargetCollisions = (): string[] => {
     const owners = new Map<string, { path: string; refs: string[] }>();
+
+    /**
+     * Records one owner for a physical target path.
+     *
+     * @param filePath - Physical target path.
+     * @param ref - Description of the logical save and role.
+     * @returns Nothing.
+     */
     const add = (filePath: string, ref: string): void => {
       const key = physicalPathKey(filePath);
       const existing = owners.get(key);
@@ -740,6 +950,12 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
     }
   }
 
+  /**
+   * Quarantines recognized Syncthing conflict files.
+   *
+   * @returns Nothing.
+   * @throws When a conflict file cannot be copied or removed.
+   */
   const processSyncthingConflicts = (): void => {
     if (!config.policy.quarantineSyncthingConflicts) {
       return;
@@ -748,6 +964,12 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
       if (!existsSync(conflictPath)) {
         continue;
       }
+      /**
+       * Builds a safe relative path for a conflict file.
+       *
+       * @param base - Directory that contains the conflict file.
+       * @returns A safe relative path using sanitized parts.
+       */
       const safeRelative = (base: string): string =>
         path
           .relative(base, conflictPath)
@@ -838,10 +1060,29 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
       }
     }
 
+    /**
+     * Lists and sorts platform files for one role.
+     *
+     * @param role - Artifact role to select.
+     * @returns Sorted platform scan entries for the role.
+     */
     const platformCandidates = (role: string): PlatformScanEntry[] =>
       [...(save.platformFiles.get(role) ?? [])].sort((a, b) => a.path.localeCompare(b.path));
+    /**
+     * Returns the canonical platform path for one role.
+     *
+     * @param role - Artifact role to locate.
+     * @returns The canonical platform path for the role.
+     */
     const canonicalPathFor = (role: string): string =>
       platformPathFor(platformTree.dir, canonical, save.stem, role);
+    /**
+     * Selects the primary platform file for one role.
+     *
+     * @param role - Artifact role to select.
+     * @returns The chosen entry, its hash, duplicates, and path.
+     * @throws When the selected platform file cannot be read.
+     */
     const choosePlatform = (
       role: string,
     ): {
@@ -1168,6 +1409,12 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
         }
       }
 
+      /**
+       * Checks whether a target still matches the scanned hash.
+       *
+       * @param targetPath - Target file path to check.
+       * @returns `true` when the target is unchanged.
+       */
       const isTargetFresh = (targetPath: string): boolean => {
         const currentExists = existsSync(targetPath);
         const scannedHash = observedHashes.get(targetPath);
@@ -1183,6 +1430,15 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
         return scannedHash === undefined;
       };
 
+      /**
+       * Writes the winner to every target and cleans duplicates.
+       *
+       * @param winnerHash - Hash of the winner contents.
+       * @param winnerBytes - Bytes of the winner contents.
+       * @param options - Optional conflict metadata for the write.
+       * @returns `true` when all writes succeeded, else `false`.
+       * @throws When a write, verification, or cleanup fails.
+       */
       const writeToAll = (
         winnerHash: string,
         winnerBytes: Buffer,
@@ -1293,6 +1549,11 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
         return true;
       };
 
+      /**
+       * Records a write abort as an error for the role.
+       *
+       * @returns Nothing.
+       */
       const abortWriteFailure = (): void => {
         counts.errors += 1;
         const message = `Aborting save '${save.key}' role '${role}': a target changed during reconciliation`;
@@ -1300,6 +1561,13 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
         log({ level: "error", event: "save_write_aborted", key: save.key, role });
       };
 
+      /**
+       * Quarantines every platform and Slot copy that differs from the winner.
+       *
+       * @param winnerHash - Hash of the winner contents.
+       * @returns Nothing.
+       * @throws When a loser file cannot be copied to staging.
+       */
       const quarantineLosers = (winnerHash: string): void => {
         if (platformValue.entry !== undefined && platformValue.hash !== winnerHash) {
           quarantineOnce("conflicts", platformValue.entry.path, {
@@ -1556,6 +1824,13 @@ export function reconcileOnce(options: ReconcileOptions): ReconcileResult {
   return { summary, state };
 }
 
+/**
+ * Resolves the platform file identity for a scan entry.
+ *
+ * @param mapping - Loaded platform and core mapping.
+ * @param entry - Platform scan entry to identify.
+ * @returns The variant and role, or `undefined` if unrecognized.
+ */
 function identifyPlatformIdentity(
   mapping: Mapping,
   entry: PlatformScanEntry,
@@ -1563,6 +1838,15 @@ function identifyPlatformIdentity(
   return identifyPlatformFile(mapping, entry.platform, entry.extension);
 }
 
+/**
+ * Checks whether the scan shows a layout change that must freeze the run.
+ *
+ * @param config - Resolved bridge configuration.
+ * @param mapping - Loaded platform and core mapping.
+ * @param state - Persisted state to compare with the scan.
+ * @param scan - Current tree scan result.
+ * @returns Whether the run must freeze and any freeze reasons.
+ */
 function detectLayoutFreeze(
   config: ResolvedConfig,
   mapping: Mapping,

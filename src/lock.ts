@@ -2,13 +2,30 @@ import { closeSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, wri
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 
+/**
+ * Error raised when the bridge cannot acquire its run lock.
+ */
 export class LockError extends Error {
+  /**
+   * Creates a lock error.
+   *
+   * @param message - Human-readable error message.
+   */
   constructor(message: string) {
     super(message);
     this.name = "LockError";
   }
 }
 
+/**
+ * Creates an exclusive run lock file.
+ *
+ * The returned function removes the lock only if this process still owns it.
+ *
+ * @param lockFile - Path of the lock file to create.
+ * @returns A function that releases the lock.
+ * @throws When the lock file exists or cannot be created.
+ */
 export function acquireLock(lockFile: string): () => void {
   const directory = path.dirname(lockFile);
   mkdirSync(directory, { recursive: true });

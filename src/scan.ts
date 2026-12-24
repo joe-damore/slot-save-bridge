@@ -4,6 +4,9 @@ import type { ResolvedConfig } from "./config.js";
 import type { Mapping } from "./mapping.js";
 import { parseSaveFileName } from "./slot.js";
 
+/**
+ * Scanned save file found under the Slot tree.
+ */
 export interface SlotScanEntry {
   kind: "slot";
   path: string;
@@ -15,6 +18,9 @@ export interface SlotScanEntry {
   size: number;
 }
 
+/**
+ * Scanned save file found under a platform tree.
+ */
 export interface PlatformScanEntry {
   kind: "platform";
   path: string;
@@ -25,6 +31,9 @@ export interface PlatformScanEntry {
   size: number;
 }
 
+/**
+ * Result of scanning the Slot and platform trees.
+ */
 export interface TreeScanResult {
   slotFiles: SlotScanEntry[];
   platformFiles: PlatformScanEntry[];
@@ -34,6 +43,12 @@ export interface TreeScanResult {
   errors: string[];
 }
 
+/**
+ * Checks whether a file or directory name should be ignored.
+ *
+ * @param name - File or directory name to check.
+ * @returns `true` when the name is temporary or hidden.
+ */
 function isSkippedName(name: string): boolean {
   if (name.startsWith(".")) {
     return true;
@@ -45,6 +60,13 @@ function isSkippedName(name: string): boolean {
   return lower.endsWith(".partial") || lower.endsWith(".tmp");
 }
 
+/**
+ * Checks whether a file is a recognized Syncthing conflict.
+ *
+ * @param fileName - File name to check.
+ * @param mapping - Loaded platform and core mapping.
+ * @returns `true` when the name is a save file conflict.
+ */
 function isRecognizedSyncConflict(fileName: string, mapping: Mapping): boolean {
   const markerIndex = fileName.indexOf(".sync-conflict-");
   if (markerIndex <= 0) {
@@ -56,6 +78,14 @@ function isRecognizedSyncConflict(fileName: string, mapping: Mapping): boolean {
   return parseSaveFileName(`${prefix}${extension}`, mapping) !== undefined;
 }
 
+/**
+ * Checks that a save file size is within policy limits.
+ *
+ * @param filePath - Path of the save file to check.
+ * @param errors - Error list that receives policy failures.
+ * @param maxSaveBytes - Maximum permitted save size in bytes.
+ * @returns The file size, or `undefined` when the file is rejected.
+ */
 function checkSize(
   filePath: string,
   errors: string[],
@@ -82,6 +112,16 @@ function checkSize(
   return size;
 }
 
+/**
+ * Recursively scans the Slot tree for save files.
+ *
+ * @param root - Root directory of the Slot tree.
+ * @param relativeParts - Current directory parts relative to root.
+ * @param result - Scan result that receives found entries.
+ * @param config - Resolved bridge configuration.
+ * @param mapping - Loaded platform and core mapping.
+ * @returns Nothing.
+ */
 function walkSlotDir(
   root: string,
   relativeParts: string[],
@@ -152,6 +192,13 @@ function walkSlotDir(
   }
 }
 
+/**
+ * Scans the Slot tree and every configured platform tree.
+ *
+ * @param config - Resolved bridge configuration.
+ * @param mapping - Loaded platform and core mapping.
+ * @returns The scan result with entries, warnings, and errors.
+ */
 export function scanTrees(config: ResolvedConfig, mapping: Mapping): TreeScanResult {
   const result: TreeScanResult = {
     slotFiles: [],

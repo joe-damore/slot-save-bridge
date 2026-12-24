@@ -7,6 +7,9 @@ import type {
 } from "./mapping.js";
 import { resolveCoreFolderName } from "./mapping.js";
 
+/**
+ * Resolved save folder details for one core.
+ */
 export interface CoreTarget {
   core: string;
   saveExtension: string;
@@ -14,21 +17,39 @@ export interface CoreTarget {
   subdir?: string;
 }
 
+/**
+ * Save file name split into stem and extension.
+ */
 export interface ParsedSaveName {
   stem: string;
   extension: string;
 }
 
+/**
+ * Inputs used to match a platform variant.
+ */
 export interface AttributeLookup {
   romExtension?: string;
   coreExtension?: string;
   coreFolder?: string;
 }
 
+/**
+ * Normalizes a name for case-insensitive comparisons.
+ *
+ * @param value - Name to normalize.
+ * @returns The NFC-normalized lowercase name.
+ */
 export function normalizeName(value: string): string {
   return value.normalize("NFC").toLowerCase();
 }
 
+/**
+ * Extracts the title stem from a ROM or save file name.
+ *
+ * @param romFileName - File name or path to inspect.
+ * @returns The file name without directory and final extension.
+ */
 export function titleOf(romFileName: string): string {
   const base = romFileName.replace(/^.*[\\/]/, "");
   const lastDot = base.lastIndexOf(".");
@@ -40,10 +61,24 @@ export function titleOf(romFileName: string): string {
   return bare;
 }
 
+/**
+ * Resolves a core folder name through aliases.
+ *
+ * @param mapping - Loaded platform and core mapping.
+ * @param coreFolder - Core folder name to resolve.
+ * @returns The canonical core name, or `undefined` if unknown.
+ */
 export function resolveCore(mapping: Mapping, coreFolder: string): string | undefined {
   return resolveCoreFolderName(mapping, coreFolder);
 }
 
+/**
+ * Builds target information for a core folder name.
+ *
+ * @param mapping - Loaded platform and core mapping.
+ * @param coreFolder - Core folder name to resolve.
+ * @returns Core target details, or `undefined` if unavailable.
+ */
 export function coreTarget(mapping: Mapping, coreFolder: string): CoreTarget | undefined {
   const resolved = resolveCoreFolderName(mapping, coreFolder);
   if (resolved === undefined) {
@@ -72,6 +107,14 @@ interface PlatformSpec {
   targets: string[];
 }
 
+/**
+ * Resolves one platform specification or variant.
+ *
+ * @param mapping - Loaded platform and core mapping.
+ * @param platformKey - Platform key to resolve.
+ * @param variantName - Optional variant name for variant platforms.
+ * @returns The platform specification, or `undefined` if invalid.
+ */
 function platformSpec(
   mapping: Mapping,
   platformKey: string,
@@ -108,11 +151,26 @@ function platformSpec(
   };
 }
 
+/**
+ * Lists the variant names for a platform.
+ *
+ * @param mapping - Loaded platform and core mapping.
+ * @param platformKey - Platform key to inspect.
+ * @returns Variant names, or an empty array for simple platforms.
+ */
 export function listVariants(mapping: Mapping, platformKey: string): string[] {
   const platform = mapping.platforms[platformKey];
   return platform?.variants === undefined ? [] : Object.keys(platform.variants);
 }
 
+/**
+ * Resolves target cores for a platform or variant.
+ *
+ * @param mapping - Loaded platform and core mapping.
+ * @param platformKey - Platform key to resolve.
+ * @param variantName - Optional variant name for variant platforms.
+ * @returns Target core details, or `undefined` if unresolvable.
+ */
 export function platformTargets(
   mapping: Mapping,
   platformKey: string,
@@ -136,6 +194,14 @@ export function platformTargets(
   return targets;
 }
 
+/**
+ * Resolves canonical save settings for a platform or variant.
+ *
+ * @param mapping - Loaded platform and core mapping.
+ * @param platformKey - Platform key to resolve.
+ * @param variantName - Optional variant name for variant platforms.
+ * @returns Canonical settings, or `undefined` if unresolvable.
+ */
 export function platformCanonical(
   mapping: Mapping,
   platformKey: string,
@@ -144,6 +210,12 @@ export function platformCanonical(
   return platformSpec(mapping, platformKey, variantName)?.canonical;
 }
 
+/**
+ * Converts a string or string array to an array.
+ *
+ * @param value - Value to convert.
+ * @returns An array, or `undefined` for an undefined value.
+ */
 function toArray(value: string | string[] | undefined): string[] | undefined {
   if (value === undefined) {
     return undefined;
@@ -151,6 +223,13 @@ function toArray(value: string | string[] | undefined): string[] | undefined {
   return Array.isArray(value) ? value : [value];
 }
 
+/**
+ * Checks whether a list contains a normalized candidate.
+ *
+ * @param values - Values to search.
+ * @param candidate - Optional value to find.
+ * @returns `true` when a normalized value matches.
+ */
 function includesNormalized(values: string[], candidate: string | undefined): boolean {
   if (candidate === undefined) {
     return false;
@@ -159,6 +238,13 @@ function includesNormalized(values: string[], candidate: string | undefined): bo
   return values.some((value) => normalizeName(value) === normalized);
 }
 
+/**
+ * Checks whether a variant condition matches a lookup.
+ *
+ * @param when - Variant condition to test.
+ * @param lookup - Attributes of the file being attributed.
+ * @returns `true` when at least one configured condition matches.
+ */
 function matchesWhen(when: VariantWhenConfig, lookup: AttributeLookup): boolean {
   const checks: boolean[] = [];
 
@@ -182,6 +268,14 @@ function matchesWhen(when: VariantWhenConfig, lookup: AttributeLookup): boolean 
   return checks.length > 0 && checks.some(Boolean);
 }
 
+/**
+ * Finds the first matching variant for a platform.
+ *
+ * @param mapping - Loaded platform and core mapping.
+ * @param platformKey - Platform key to inspect.
+ * @param lookup - Attributes of the file being attributed.
+ * @returns The matching variant name, or `undefined` if none matches.
+ */
 export function findVariant(
   mapping: Mapping,
   platformKey: string,
@@ -200,6 +294,14 @@ export function findVariant(
   return undefined;
 }
 
+/**
+ * Finds an imposed core for a ROM extension.
+ *
+ * @param mapping - Loaded platform and core mapping.
+ * @param platformKey - Platform key to inspect.
+ * @param romExtension - ROM file extension to match.
+ * @returns The imposed core name, or `undefined` if none applies.
+ */
 export function imposedCoreFor(
   mapping: Mapping,
   platformKey: string,
@@ -218,6 +320,13 @@ export function imposedCoreFor(
   return undefined;
 }
 
+/**
+ * Lists platforms that use a core as a target.
+ *
+ * @param mapping - Loaded platform and core mapping.
+ * @param coreFolder - Core folder name to resolve.
+ * @returns Platform keys that target the core.
+ */
 export function candidatePlatformsForCore(
   mapping: Mapping,
   coreFolder: string,
@@ -247,9 +356,21 @@ export function candidatePlatformsForCore(
   return platforms;
 }
 
+/**
+ * Collects all save file suffixes from the mapping.
+ *
+ * @param mapping - Loaded platform and core mapping.
+ * @returns Sorted suffixes, longest first.
+ */
 export function saveSuffixes(mapping: Mapping): string[] {
   const suffixes = new Set<string>();
 
+  /**
+   * Adds one extension to the suffix set.
+   *
+   * @param extension - Optional extension to add.
+   * @returns Nothing.
+   */
   const add = (extension: string | undefined): void => {
     if (extension !== undefined) {
       suffixes.add(extension.toLowerCase());
@@ -285,11 +406,24 @@ export function saveSuffixes(mapping: Mapping): string[] {
   return [...suffixes].sort((a, b) => b.length - a.length || a.localeCompare(b));
 }
 
+/**
+ * Variant and role identity for a platform save file.
+ */
 export interface PlatformFileIdentity {
   variant: string;
   role: string;
 }
 
+/**
+ * Resolves the role of a platform file extension.
+ *
+ * @param mapping - Loaded platform and core mapping.
+ * @param platformKey - Platform key to inspect.
+ * @param canonical - Canonical save settings for the platform.
+ * @param targetNames - Target core names for the platform.
+ * @param extension - File extension to classify.
+ * @returns The role name, or `undefined` if not accepted.
+ */
 function specExtensions(
   mapping: Mapping,
   platformKey: string,
@@ -301,6 +435,13 @@ function specExtensions(
   const lowerExtension = extension.toLowerCase();
 
   const mainExtensions = new Set<string>();
+
+  /**
+   * Adds one main-save extension to the set.
+   *
+   * @param value - Optional extension to add.
+   * @returns Nothing.
+   */
   const addMain = (value: string | undefined): void => {
     if (value !== undefined) {
       mainExtensions.add(value.toLowerCase());
@@ -320,6 +461,13 @@ function specExtensions(
   }
 
   const companionExtensions = new Set<string>();
+
+  /**
+   * Adds one companion extension to the set.
+   *
+   * @param value - Optional extension to add.
+   * @returns Nothing.
+   */
   const addCompanion = (value: string | undefined): void => {
     if (value !== undefined) {
       companionExtensions.add(value.toLowerCase());
@@ -339,6 +487,14 @@ function specExtensions(
   return companionExtensions.has(lowerExtension) ? lowerExtension : undefined;
 }
 
+/**
+ * Identifies the variant and role of a platform save file.
+ *
+ * @param mapping - Loaded platform and core mapping.
+ * @param platformKey - Platform key to inspect.
+ * @param extension - File extension to classify.
+ * @returns The file identity, or `undefined` if unrecognized.
+ */
 export function identifyPlatformFile(
   mapping: Mapping,
   platformKey: string,
@@ -380,6 +536,13 @@ export function identifyPlatformFile(
   return role === undefined ? undefined : { variant: "default", role };
 }
 
+/**
+ * Splits a save file name into stem and recognized suffix.
+ *
+ * @param fileName - File name or path to parse.
+ * @param mapping - Loaded platform and core mapping.
+ * @returns The parsed name, or `undefined` if unrecognized.
+ */
 export function parseSaveFileName(
   fileName: string,
   mapping: Mapping,

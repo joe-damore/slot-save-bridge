@@ -9,8 +9,14 @@ import {
   resolveCore,
 } from "./slot.js";
 
+/**
+ * Source that attributes a Slot save file to a platform.
+ */
 export type AttributionSource = "override" | "rom" | "learned" | "single";
 
+/**
+ * Platform attribution for one Slot save file.
+ */
 export interface SlotAttribution {
   platform: string;
   variant: string;
@@ -18,10 +24,30 @@ export interface SlotAttribution {
   source: AttributionSource;
 }
 
+/**
+ * Builds a normalized lookup key for a core and a save stem.
+ *
+ * @param core - Core folder name or canonical core name.
+ * @param stem - Save file stem without the extension.
+ * @returns A normalized key that identifies the core and stem pair.
+ */
 export function attributionKey(core: string, stem: string): string {
   return `${normalizeName(core)}|${normalizeName(stem)}`;
 }
 
+/**
+ * Finds the platform attribution for a Slot save file.
+ *
+ * Applies an override, a single candidate, a ROM index match, or a
+ * learned attribution in that order.
+ *
+ * @param entry - Scanned Slot save file to attribute.
+ * @param mapping - Loaded platform and core mapping.
+ * @param romIndex - Index of known ROM stems per platform.
+ * @param overrides - Explicit platform overrides keyed by core and stem.
+ * @param learned - Previously learned platform attributions.
+ * @returns The platform attribution, or `undefined` when none applies.
+ */
 export function attributeSlotEntry(
   entry: SlotScanEntry,
   mapping: Mapping,

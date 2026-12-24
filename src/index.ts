@@ -21,6 +21,9 @@ const program = new Command()
   .option("--log-level <level>", "log level: error, warn, info, debug", "info")
   .option("--log-format <format>", "log format: json or pretty", "json");
 
+/**
+ * Options shared by all CLI commands.
+ */
 interface CommonOptions {
   config: string | undefined;
   mapping: string | undefined;
@@ -28,12 +31,21 @@ interface CommonOptions {
   logFormat: string;
 }
 
+/**
+ * Options for commands that run reconciliation.
+ */
 interface RunCommandOptions extends CommonOptions {
   dryRun: boolean;
   bootstrap: boolean;
   resetState: boolean;
 }
 
+/**
+ * Reports an error and selects a process exit code.
+ *
+ * @param error - Error value to report.
+ * @returns The process exit code for the error category.
+ */
 function reportError(error: unknown): number {
   if (error instanceof StateError) {
     console.error(`error: ${error.message}`);
@@ -54,6 +66,14 @@ function reportError(error: unknown): number {
   return 1;
 }
 
+/**
+ * Validates logging options and creates a logger.
+ *
+ * @param logLevel - Requested log level text.
+ * @param logFormat - Requested log format text.
+ * @returns A configured logger instance.
+ * @throws When the level or format value is invalid.
+ */
 function makeLogger(logLevel: string, logFormat: string): Logger {
   if (!isLogLevel(logLevel)) {
     throw new ConfigError(`Invalid --log-level '${logLevel}'`);
@@ -64,6 +84,13 @@ function makeLogger(logLevel: string, logFormat: string): Logger {
   return createLogger(logLevel, logFormat);
 }
 
+/**
+ * Loads the configuration and mapping and checks consistency.
+ *
+ * @param options - Common CLI options with config and mapping paths.
+ * @returns The resolved configuration and loaded mapping.
+ * @throws When config loading, mapping loading, or validation fails.
+ */
 function loadValidatedConfig(options: CommonOptions): {
   config: ResolvedConfig;
   mapping: Mapping;
@@ -80,6 +107,12 @@ function loadValidatedConfig(options: CommonOptions): {
   return { config, mapping };
 }
 
+/**
+ * Runs one reconciliation command from the CLI.
+ *
+ * @param options - Command options for the reconciliation run.
+ * @returns A process exit code for the run result.
+ */
 function runCommand(options: RunCommandOptions): number {
   if (options.config === undefined) {
     console.error("error: --config <path> is required");
@@ -139,6 +172,12 @@ function runCommand(options: RunCommandOptions): number {
   }
 }
 
+/**
+ * Runs the CLI validation command.
+ *
+ * @param options - Common CLI options with config and mapping paths.
+ * @returns A process exit code for the validation result.
+ */
 function validateCommand(options: CommonOptions): number {
   try {
     const { config } = loadValidatedConfig(options);
@@ -163,6 +202,12 @@ function validateCommand(options: CommonOptions): number {
   }
 }
 
+/**
+ * Counts files recursively under a directory.
+ *
+ * @param directory - Directory path to inspect.
+ * @returns The number of files found.
+ */
 function countFiles(directory: string): number {
   if (!existsSync(directory)) {
     return 0;
@@ -178,6 +223,12 @@ function countFiles(directory: string): number {
   return count;
 }
 
+/**
+ * Runs the CLI status command.
+ *
+ * @param options - Common CLI options with config and mapping paths.
+ * @returns A process exit code for the status result.
+ */
 function statusCommand(options: CommonOptions): number {
   try {
     const { config, mapping } = loadValidatedConfig(options);
@@ -210,6 +261,11 @@ function statusCommand(options: CommonOptions): number {
   }
 }
 
+/**
+ * Prints the shipped default mapping JSON to standard output.
+ *
+ * @returns A process exit code for the command result.
+ */
 function printDefaultMappingCommand(): number {
   try {
     const defaultPath = path.resolve(
@@ -225,6 +281,11 @@ function printDefaultMappingCommand(): number {
   }
 }
 
+/**
+ * Builds common command options from global program options.
+ *
+ * @returns Common CLI options for a subcommand.
+ */
 function commonOptions(): CommonOptions {
   const globalOptions = program.opts();
   return {

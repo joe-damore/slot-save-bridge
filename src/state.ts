@@ -47,14 +47,38 @@ const stateSchema = z.strictObject({
   pendingDeletions: z.record(z.string(), pendingDeletionSchema).default({}),
 });
 
+/**
+ * Saved state for one artifact role.
+ */
 export type StateArtifact = z.infer<typeof artifactSchema>;
+
+/**
+ * Saved state for one logical save.
+ */
 export type StateSave = z.infer<typeof saveSchema>;
+
+/**
+ * Saved state for one pending deletion.
+ */
 export type PendingDeletion = z.infer<typeof pendingDeletionSchema>;
+
+/**
+ * Complete persisted bridge state.
+ */
 export type StateFile = z.infer<typeof stateSchema>;
 
+/**
+ * Error raised when state data is missing or invalid.
+ */
 export class StateError extends Error {
   readonly kind: "missing" | "corrupt";
 
+  /**
+   * Creates a state error.
+   *
+   * @param kind - Error category for the state problem.
+   * @param message - Human-readable error message.
+   */
   constructor(kind: "missing" | "corrupt", message: string) {
     super(message);
     this.name = "StateError";
@@ -62,6 +86,12 @@ export class StateError extends Error {
   }
 }
 
+/**
+ * Formats Zod validation issues as readable strings.
+ *
+ * @param error - Zod validation error to format.
+ * @returns One formatted issue string per validation error.
+ */
 function formatZodIssues(error: z.ZodError): string[] {
   return error.issues.map((issue) => {
     const issuePath = issue.path.length > 0 ? issue.path.join(".") : "(root)";
@@ -69,6 +99,11 @@ function formatZodIssues(error: z.ZodError): string[] {
   });
 }
 
+/**
+ * Creates a new empty state object.
+ *
+ * @returns A fresh state with no saves or attributions.
+ */
 export function emptyState(): StateFile {
   return {
     version: 2,
@@ -78,6 +113,13 @@ export function emptyState(): StateFile {
   };
 }
 
+/**
+ * Validates parsed state data.
+ *
+ * @param data - Parsed JSON data to validate.
+ * @returns The validated state.
+ * @throws When the data does not match the state schema.
+ */
 export function parseState(data: unknown): StateFile {
   const result = stateSchema.safeParse(data);
   if (!result.success) {
@@ -89,6 +131,13 @@ export function parseState(data: unknown): StateFile {
   return result.data;
 }
 
+/**
+ * Loads and validates the persisted state file.
+ *
+ * @param filePath - Path of the state JSON file.
+ * @returns The loaded state.
+ * @throws When the file is missing, unreadable, or invalid.
+ */
 export function loadState(filePath: string): StateFile {
   let raw: string;
   try {
@@ -119,6 +168,12 @@ export function loadState(filePath: string): StateFile {
   }
 }
 
+/**
+ * Flushes directory metadata to disk when supported.
+ *
+ * @param directory - Directory path to flush.
+ * @returns Nothing.
+ */
 function fsyncDirectory(directory: string): void {
   try {
     const fd = openSync(directory, "r");
@@ -132,6 +187,13 @@ function fsyncDirectory(directory: string): void {
   }
 }
 
+/**
+ * Writes state atomically and keeps a backup of the old file.
+ *
+ * @param filePath - Path of the state JSON file.
+ * @param state - State data to write.
+ * @throws When the state file cannot be written or replaced.
+ */
 export function saveState(filePath: string, state: StateFile): void {
   const directory = path.dirname(filePath);
   mkdirSync(directory, { recursive: true });

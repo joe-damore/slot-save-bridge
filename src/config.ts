@@ -49,24 +49,39 @@ const rawConfigSchema = z.strictObject({
     .optional(),
 });
 
+/**
+ * Validated configuration data before path resolution.
+ */
 export type RawConfig = z.infer<typeof rawConfigSchema>;
 
+/**
+ * Resolved Slot tree settings.
+ */
 export interface ResolvedTree {
   root: string;
   guards: string[];
 }
 
+/**
+ * Resolved platform tree settings.
+ */
 export interface ResolvedPlatformTree {
   dir: string;
   guards: string[];
 }
 
+/**
+ * Resolved ROM directory and cache settings.
+ */
 export interface ResolvedRomsConfig {
   base: string | undefined;
   dirsByPlatform: Record<string, string[]>;
   cacheMinutes: number;
 }
 
+/**
+ * Resolved state and staging file paths.
+ */
 export interface ResolvedStateConfig {
   dir: string;
   file: string;
@@ -75,6 +90,9 @@ export interface ResolvedStateConfig {
   overridesFile: string;
 }
 
+/**
+ * Resolved reconciliation policy settings.
+ */
 export interface ResolvedPolicyConfig {
   conflict: "prefer-platform" | "prefer-slot";
   enableDeletions: boolean;
@@ -83,6 +101,9 @@ export interface ResolvedPolicyConfig {
   maxSaveBytes: number;
 }
 
+/**
+ * Fully resolved bridge configuration with absolute paths.
+ */
 export interface ResolvedConfig {
   configPath: string;
   configDir: string;
@@ -96,9 +117,18 @@ export interface ResolvedConfig {
   policy: ResolvedPolicyConfig;
 }
 
+/**
+ * Error raised when configuration data is invalid.
+ */
 export class ConfigError extends Error {
   readonly issues: string[];
 
+  /**
+   * Creates a configuration error.
+   *
+   * @param message - Human-readable error message.
+   * @param issues - Detailed validation issues.
+   */
   constructor(message: string, issues: string[] = []) {
     super(issues.length > 0 ? `${message}: ${issues.join("; ")}` : message);
     this.name = "ConfigError";
@@ -106,6 +136,12 @@ export class ConfigError extends Error {
   }
 }
 
+/**
+ * Formats Zod validation issues as readable strings.
+ *
+ * @param error - Zod validation error to format.
+ * @returns One formatted issue string per validation error.
+ */
 function formatZodIssues(error: z.ZodError): string[] {
   return error.issues.map((issue) => {
     const issuePath = issue.path.length > 0 ? issue.path.join(".") : "(root)";
@@ -113,15 +149,36 @@ function formatZodIssues(error: z.ZodError): string[] {
   });
 }
 
+/**
+ * Resolves a path value against a base directory.
+ *
+ * @param base - Base directory for relative values.
+ * @param value - Absolute or relative path value.
+ * @returns A normalized absolute path.
+ */
 function resolvePath(base: string, value: string): string {
   return path.isAbsolute(value) ? path.normalize(value) : path.resolve(base, value);
 }
 
+/**
+ * Checks whether a child path is strictly inside a parent path.
+ *
+ * @param child - Candidate child path.
+ * @param parent - Candidate parent path.
+ * @returns `true` when the child is inside the parent.
+ */
 function isInside(child: string, parent: string): boolean {
   const relative = path.relative(path.resolve(parent), path.resolve(child));
   return relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative);
 }
 
+/**
+ * Validates raw configuration data.
+ *
+ * @param data - Parsed JSON data to validate.
+ * @returns The validated raw configuration.
+ * @throws When the data does not match the configuration schema.
+ */
 export function parseRawConfig(data: unknown): RawConfig {
   const result = rawConfigSchema.safeParse(data);
   if (!result.success) {
@@ -130,13 +187,35 @@ export function parseRawConfig(data: unknown): RawConfig {
   return result.data;
 }
 
+/**
+ * Resolves raw configuration values to absolute paths and defaults.
+ *
+ * @param raw - Validated raw configuration data.
+ * @param configPath - Path of the configuration file.
+ * @returns The resolved configuration.
+ * @throws When configured paths overlap in an invalid way.
+ */
 export function resolveConfig(raw: RawConfig, configPath: string): ResolvedConfig {
   const absoluteConfigPath = path.resolve(configPath);
   const configDir = path.dirname(absoluteConfigPath);
+
+  /**
+   * Resolves a path relative to the configuration directory.
+   *
+   * @param value - Absolute or relative path value.
+   * @returns A normalized absolute path.
+   */
   const fromConfig = (value: string): string => resolvePath(configDir, value);
 
   const stateDirValue = raw.state?.dir ?? ".";
   const stateDir = fromConfig(stateDirValue);
+
+  /**
+   * Resolves a path relative to the state directory.
+   *
+   * @param value - Absolute or relative path value.
+   * @returns A normalized absolute path.
+   */
   const fromState = (value: string): string => resolvePath(stateDir, value);
 
   const resolved: ResolvedConfig = {
@@ -200,6 +279,13 @@ export function resolveConfig(raw: RawConfig, configPath: string): ResolvedConfi
   return resolved;
 }
 
+/**
+ * Checks that configured platforms exist in the mapping.
+ *
+ * @param config - Resolved configuration to check.
+ * @param mapping - Loaded platform and core mapping.
+ * @throws When a configured platform is not defined in the mapping.
+ */
 export function validateConfigWithMapping(config: ResolvedConfig, mapping: Mapping): void {
   const issues: string[] = [];
   for (const platform of Object.keys(config.trees.platforms)) {
@@ -212,6 +298,13 @@ export function validateConfigWithMapping(config: ResolvedConfig, mapping: Mappi
   }
 }
 
+/**
+ * Loads, validates, and resolves a configuration file.
+ *
+ * @param configPath - Path of the JSON configuration file.
+ * @returns The resolved configuration.
+ * @throws When the file cannot be read, parsed, or validated.
+ */
 export function loadConfig(configPath: string): ResolvedConfig {
   let raw: string;
   try {

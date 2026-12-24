@@ -49,23 +49,62 @@ const platformSchema = z.strictObject({
   layout: z.enum(["core", "flat", "platform"]).optional(),
 });
 
+/**
+ * Schema for the complete platform and core mapping.
+ */
 export const mappingSchema = z.strictObject({
   version: z.number().int().positive(),
   coreSaveFolders: z.record(nonEmpty, coreSaveFolderSchema),
   platforms: z.record(nonEmpty, platformSchema),
 });
 
+/**
+ * Configuration for one core save folder.
+ */
 export type CoreSaveFolderConfig = z.infer<typeof coreSaveFolderSchema>;
+
+/**
+ * Canonical save names for one platform or variant.
+ */
 export type CanonicalConfig = z.infer<typeof canonicalSchema>;
+
+/**
+ * Rule that forces a core for selected ROM extensions.
+ */
 export type ImposedCoreConfig = z.infer<typeof imposedCoreSchema>;
+
+/**
+ * Conditions that select a platform variant.
+ */
 export type VariantWhenConfig = z.infer<typeof variantWhenSchema>;
+
+/**
+ * Configuration for one platform variant.
+ */
 export type VariantConfig = z.infer<typeof variantSchema>;
+
+/**
+ * Configuration for one platform.
+ */
 export type PlatformConfig = z.infer<typeof platformSchema>;
+
+/**
+ * Complete platform and core mapping.
+ */
 export type Mapping = z.infer<typeof mappingSchema>;
 
+/**
+ * Error raised when mapping data is invalid.
+ */
 export class MappingError extends Error {
   readonly issues: string[];
 
+  /**
+   * Creates a mapping error.
+   *
+   * @param message - Human-readable error message.
+   * @param issues - Detailed validation issues.
+   */
   constructor(message: string, issues: string[] = []) {
     super(issues.length > 0 ? `${message}: ${issues.join("; ")}` : message);
     this.name = "MappingError";
@@ -73,6 +112,12 @@ export class MappingError extends Error {
   }
 }
 
+/**
+ * Formats Zod validation issues as readable strings.
+ *
+ * @param error - Zod validation error to format.
+ * @returns One formatted issue string per validation error.
+ */
 function formatZodIssues(error: z.ZodError): string[] {
   return error.issues.map((issue) => {
     const path = issue.path.length > 0 ? issue.path.join(".") : "(root)";
@@ -80,6 +125,13 @@ function formatZodIssues(error: z.ZodError): string[] {
   });
 }
 
+/**
+ * Resolves a core folder name through alias chains.
+ *
+ * @param mapping - Loaded platform and core mapping.
+ * @param name - Core folder name or alias to resolve.
+ * @returns The canonical core name, or `undefined` if unresolved.
+ */
 export function resolveCoreFolderName(mapping: Mapping, name: string): string | undefined {
   let current: string | undefined = name;
   const seen = new Set<string>();
@@ -103,10 +155,23 @@ export function resolveCoreFolderName(mapping: Mapping, name: string): string | 
   return undefined;
 }
 
+/**
+ * Checks whether a core name resolves to a valid core.
+ *
+ * @param mapping - Loaded platform and core mapping.
+ * @param name - Core name to check.
+ * @returns `true` when the core name resolves.
+ */
 function coreHasValidAliasChain(mapping: Mapping, name: string): boolean {
   return resolveCoreFolderName(mapping, name) !== undefined;
 }
 
+/**
+ * Checks mapping semantics beyond the JSON schema.
+ *
+ * @param mapping - Loaded platform and core mapping to validate.
+ * @throws When alias, variant, target, or imposed core rules fail.
+ */
 export function validateMappingSemantics(mapping: Mapping): void {
   const issues: string[] = [];
 
@@ -146,6 +211,13 @@ export function validateMappingSemantics(mapping: Mapping): void {
       );
     }
 
+    /**
+     * Checks target core names for one platform or variant.
+     *
+     * @param label - Mapping path used in issue messages.
+     * @param targets - Target core names to check.
+     * @returns Nothing.
+     */
     const validateTargets = (label: string, targets: string[] | undefined): void => {
       if (targets === undefined || targets.length === 0) {
         issues.push(`${label}: targets are required`);
@@ -208,6 +280,13 @@ export function validateMappingSemantics(mapping: Mapping): void {
   }
 }
 
+/**
+ * Parses and validates mapping data.
+ *
+ * @param data - Parsed JSON data to validate.
+ * @returns The validated mapping.
+ * @throws When the schema or semantic checks fail.
+ */
 export function parseMapping(data: unknown): Mapping {
   const result = mappingSchema.safeParse(data);
   if (!result.success) {
@@ -218,6 +297,13 @@ export function parseMapping(data: unknown): Mapping {
   return result.data;
 }
 
+/**
+ * Loads and validates a mapping JSON file.
+ *
+ * @param filePath - Path of the mapping JSON file.
+ * @returns The validated mapping.
+ * @throws When the file cannot be read, parsed, or validated.
+ */
 export function loadMapping(filePath: string): Mapping {
   let raw: string;
   try {

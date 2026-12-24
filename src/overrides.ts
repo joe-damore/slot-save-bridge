@@ -12,19 +12,44 @@ const overridesSchema = z.strictObject({
   overrides: z.array(overrideEntrySchema).default([]),
 });
 
+/**
+ * Explicit platform override for a core and save stem pair.
+ */
 export type OverrideEntry = z.infer<typeof overrideEntrySchema>;
 
+/**
+ * Error raised when an overrides file cannot be loaded or validated.
+ */
 export class OverridesError extends Error {
+  /**
+   * Creates an overrides error.
+   *
+   * @param message - Human-readable error message.
+   */
   constructor(message: string) {
     super(message);
     this.name = "OverridesError";
   }
 }
 
+/**
+ * Builds a normalized override lookup key.
+ *
+ * @param core - Core folder name or canonical core name.
+ * @param stem - Save file stem without the extension.
+ * @returns A normalized key that identifies the core and stem pair.
+ */
 export function overrideKey(core: string, stem: string): string {
   return `${normalizeName(core)}|${normalizeName(stem)}`;
 }
 
+/**
+ * Loads explicit platform overrides from a JSON file.
+ *
+ * @param filePath - Path of the overrides JSON file.
+ * @returns A map of normalized core and stem keys to platform names.
+ * @throws When the file cannot be read, parsed, or validated.
+ */
 export function loadOverrides(filePath: string): Map<string, string> {
   const result = new Map<string, string>();
   if (!existsSync(filePath)) {
