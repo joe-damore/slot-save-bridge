@@ -7,7 +7,7 @@ Improve Syncthing interop with Slot-for-Android's counterintuitive save organiza
 
 ## Overview
 
-This is a small tool intended to support save file syncing between handheld gaming devices. Notably, the tool reconciles save data that is organized per-platform (standard convention supported by many emulators and frontends), and the otherwise incompatible per-core organization that is enforced by [Slot-for-Android](https://github.com/Baggio94/slot-for-android).
+This is a small tool intended to support save file syncing between handheld gaming devices. Notably, the tool reconciles save data that is organized per-platform (standard convention supported by many emulators and frontends), and the otherwise incompatible per-core organization that is used by [Slot-for-Android](https://github.com/Baggio94/slot-for-android).
 
 ## Usage
 
